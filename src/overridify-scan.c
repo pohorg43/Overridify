@@ -13,11 +13,11 @@
 #include <regex.h>
 #include <zlib.h>
 
-#define SCANNER_VERSION "v10.1-NativeDEX"
+#define SCANNER_VERSION "v10.2-NativeDEX"
 #define MAX_API_ENTRIES 256
 #define NUM_THREADS 8
 
-enum PropertyApiType { API_TYPE_NONE = 0, API_TYPE_BOOL, API_TYPE_INT, API_TYPE_STR, API_TYPE_GENERIC };
+enum PropertyApiType { API_TYPE_NONE = 0, API_TYPE_BOOL, API_TYPE_INT, API_TYPE_STR, API_TYPE_GENERIC, API_TYPE_SET };
 
 typedef struct { uint64_t addr; int api_type; int key_reg; } ApiEntry;
 
@@ -29,6 +29,8 @@ typedef struct {
     Elf64_Phdr *phdr;
     const Elf64_Rela *relas_plt, *relas_dyn;
     size_t count_plt, count_dyn;
+    const uint8_t *android_rela;
+    size_t android_rela_sz;
     const Elf64_Sym *syms;
     size_t sym_count;
     const char *dynstr;
@@ -56,6 +58,7 @@ typedef struct {
     char res[128];
     uint64_t t_vaddr;
     uint64_t g_vaddr;
+    int is_got_ptr;
 } PropQuery;
 
 static inline int is_valid_range(const uint8_t *data, size_t size, const void *ptr, size_t len) {
@@ -89,6 +92,29 @@ static const void* resolve_vaddr_bounded(ElfContext *ctx, uint64_t vaddr, size_t
         }
     }
     return NULL;
+}
+
+static int read_elf_static_int32(ElfContext *ctx, uint64_t vaddr, int32_t *out_val) {
+    for (int p = 0; p < ctx->ehdr->e_phnum; p++) {
+        Elf64_Phdr *ph = &ctx->phdr[p];
+        if (ph->p_type != PT_LOAD) continue;
+        if (!(ph->p_flags & PF_W) || (ph->p_flags & PF_X)) continue;
+        if (vaddr < ph->p_vaddr || vaddr + 4 > ph->p_vaddr + ph->p_memsz) continue;
+        uint64_t rel = vaddr - ph->p_vaddr;
+        if (rel + 4 <= ph->p_filesz) {
+            uint64_t off = ph->p_offset + rel;
+            if (off + 4 > ctx->size) return 0;
+            int32_t v = 0;
+            memcpy(&v, ctx->data + off, 4);
+            *out_val = v;
+            return 1;
+        } else if (rel >= ph->p_filesz) {
+            *out_val = 0;
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
 }
 
 static uint64_t file_offset_to_vaddr(Elf64_Ehdr *ehdr, Elf64_Phdr *phdr, uint64_t offset) {
@@ -144,8 +170,8 @@ static inline int get_symbol_property_api_type(const char *name, int *out_key_re
     if (strstr(name, "GetProperty") || strstr(name, "PropertyGet") || strstr(name, "property_get") ||
         strstr(name, "GetProp") ||
         strstr(name, "__system_property_find") || strstr(name, "__system_property_read")) return API_TYPE_STR;
-    if (strstr(name, "SetProperty") || strstr(name, "property_set") || strstr(name, "__system_property_set") ||
-        strstr(name, "WaitForProperty")) return API_TYPE_GENERIC;
+    if (strstr(name, "SetProperty") || strstr(name, "property_set") || strstr(name, "__system_property_set")) return API_TYPE_SET;
+    if (strstr(name, "WaitForProperty")) return API_TYPE_GENERIC;
     if (strstr(name, "sysprop") || strstr(name, "system_properties") || strstr(name, "aconfig_storage")) return API_TYPE_GENERIC;
     return API_TYPE_NONE;
 }
@@ -189,6 +215,9 @@ static void init_elf_context(ElfContext *ctx, const uint8_t *data, size_t size, 
                 } else if (!strcmp(name, ".rela.dyn") && shdr[i].sh_type == SHT_RELA) {
                     ctx->relas_dyn = (const Elf64_Rela *)(data + shdr[i].sh_offset);
                     ctx->count_dyn = shdr[i].sh_size / sizeof(Elf64_Rela);
+                } else if (!strcmp(name, ".rela.dyn") && shdr[i].sh_type == 0x60000002) {
+                    ctx->android_rela = data + shdr[i].sh_offset;
+                    ctx->android_rela_sz = shdr[i].sh_size;
                 } else if (!strcmp(name, ".dynsym")) {
                     ctx->syms = (const Elf64_Sym *)(data + shdr[i].sh_offset);
                     ctx->sym_count = shdr[i].sh_size / sizeof(Elf64_Sym);
@@ -209,18 +238,24 @@ static void init_elf_context(ElfContext *ctx, const uint8_t *data, size_t size, 
             if (phdr[p].p_type != PT_DYNAMIC || !is_valid_range(data, size, data + phdr[p].p_offset, phdr[p].p_filesz)) continue;
             const Elf64_Dyn *dyn = (const Elf64_Dyn *)(data + phdr[p].p_offset);
             size_t dyn_count = phdr[p].p_filesz / sizeof(Elf64_Dyn);
-            uint64_t jmprel_v = 0, rela_v = 0, sym_v = 0, str_v = 0, hash_v = 0, ghash_v = 0;
-            size_t plt_sz = 0, rela_sz = 0, rela_ent = 0;
+            uint64_t jmprel_v = 0, rela_v = 0, arela_v = 0, sym_v = 0, str_v = 0, hash_v = 0, ghash_v = 0;
+            size_t plt_sz = 0, rela_sz = 0, arela_sz = 0, rela_ent = 0;
             for (size_t d = 0; d < dyn_count; d++) {
                 if (dyn[d].d_tag == DT_JMPREL) jmprel_v = dyn[d].d_un.d_ptr;
                 else if (dyn[d].d_tag == DT_PLTRELSZ) plt_sz = dyn[d].d_un.d_val;
                 else if (dyn[d].d_tag == DT_RELA) rela_v = dyn[d].d_un.d_ptr;
                 else if (dyn[d].d_tag == DT_RELASZ) rela_sz = dyn[d].d_un.d_val;
                 else if (dyn[d].d_tag == DT_RELAENT) rela_ent = dyn[d].d_un.d_val;
+                else if (dyn[d].d_tag == 0x60000011) arela_v = dyn[d].d_un.d_ptr;
+                else if (dyn[d].d_tag == 0x60000012) arela_sz = dyn[d].d_un.d_val;
                 else if (dyn[d].d_tag == DT_SYMTAB) sym_v = dyn[d].d_un.d_ptr;
                 else if (dyn[d].d_tag == DT_STRTAB) str_v = dyn[d].d_un.d_ptr;
                 else if (dyn[d].d_tag == DT_HASH) hash_v = dyn[d].d_un.d_ptr;
                 else if (dyn[d].d_tag == DT_GNU_HASH) ghash_v = dyn[d].d_un.d_ptr;
+            }
+            if (!ctx->android_rela && arela_v && arela_sz >= 4) {
+                const uint8_t *ptr = (const uint8_t *)resolve_vaddr_bounded(ctx, arela_v, arela_sz);
+                if (ptr && !memcmp(ptr, "APS2", 4)) { ctx->android_rela = ptr; ctx->android_rela_sz = arela_sz; }
             }
             if (!ctx->relas_plt && jmprel_v && plt_sz >= sizeof(Elf64_Rela)) {
                 const Elf64_Rela *ptr = (const Elf64_Rela *)resolve_vaddr_bounded(ctx, jmprel_v, plt_sz);
@@ -787,6 +822,146 @@ static int is_candidate_prop_syntax(const char *s, size_t len) {
     return (dots >= 1 && seg_len >= 1);
 }
 
+static int resolve_ctor_field_default(ElfContext *ctx, uint64_t call_va, int target_off, int32_t *out_val) {
+    if (target_off <= 0 || (!ctx->syms && !ctx->symtab)) return 0;
+    const char *method_name = NULL;
+    const Elf64_Sym *tables[2] = { ctx->syms, ctx->symtab };
+    size_t counts[2] = { ctx->sym_count, ctx->symtab_count };
+    const char *strs[2] = { ctx->dynstr, ctx->strtab };
+    for (int t = 0; t < 2 && !method_name; t++) {
+        if (!tables[t] || !strs[t]) continue;
+        for (size_t s = 0; s < counts[t]; s++) {
+            const Elf64_Sym *sym = &tables[t][s];
+            if (!is_valid_range(ctx->data, ctx->size, sym, sizeof(Elf64_Sym))) break;
+            if (sym->st_shndx == SHN_UNDEF || ELF64_ST_TYPE(sym->st_info) != STT_FUNC || sym->st_size == 0) continue;
+            if (call_va >= sym->st_value && call_va < sym->st_value + sym->st_size) {
+                const char *sn = strs[t] + sym->st_name;
+                if (is_valid_range(ctx->data, ctx->size, sn, 4) && !strncmp(sn, "_ZN", 3)) {
+                    method_name = sn;
+                    break;
+                }
+            }
+        }
+    }
+    if (!method_name) return 0;
+    // Parse Itanium C++ nested name _ZN<len><id><len><id>... to strip final method name
+    const char *p = method_name + 3;
+    if (*p == 'K') p++; // const-qualified method _ZNK...
+    const char *last_comp = NULL;
+    int comps = 0;
+    while (*p >= '0' && *p <= '9') {
+        const char *comp_start = p;
+        size_t len = 0;
+        while (*p >= '0' && *p <= '9') { len = len * 10 + (size_t)(*p - '0'); p++; }
+        if (len == 0 || strlen(p) < len) return 0;
+        last_comp = comp_start;
+        p += len;
+        comps++;
+    }
+    if (comps < 2 || !last_comp) return 0;
+    size_t prefix_len = (size_t)(last_comp - (method_name + 3));
+    if (method_name[3] == 'K') prefix_len--;
+    if (prefix_len == 0 || prefix_len > 200) return 0;
+    char ctor_c2[220], ctor_c1[220];
+    const char *ns_start = (method_name[3] == 'K') ? (method_name + 4) : (method_name + 3);
+    snprintf(ctor_c2, sizeof(ctor_c2), "_ZN%.*sC2E", (int)prefix_len, ns_start);
+    snprintf(ctor_c1, sizeof(ctor_c1), "_ZN%.*sC1E", (int)prefix_len, ns_start);
+    size_t c2_len = strlen(ctor_c2);
+
+    int found = 0, ambiguous = 0;
+    int32_t found_val = 0;
+    for (int t = 0; t < 2 && !ambiguous; t++) {
+        if (!tables[t] || !strs[t]) continue;
+        for (size_t s = 0; s < counts[t] && !ambiguous; s++) {
+            const Elf64_Sym *sym = &tables[t][s];
+            if (!is_valid_range(ctx->data, ctx->size, sym, sizeof(Elf64_Sym))) break;
+            if (sym->st_shndx == SHN_UNDEF || ELF64_ST_TYPE(sym->st_info) != STT_FUNC) continue;
+            if (sym->st_size < 16 || sym->st_size > 16384) continue;
+            const char *sn = strs[t] + sym->st_name;
+            if (!is_valid_range(ctx->data, ctx->size, sn, c2_len)) continue;
+            if (strncmp(sn, ctor_c2, c2_len) != 0 && strncmp(sn, ctor_c1, c2_len) != 0) continue;
+            const uint32_t *cinsts = (const uint32_t *)resolve_vaddr_bounded(ctx, sym->st_value, sym->st_size);
+            if (!cinsts) continue;
+            size_t ccnt = sym->st_size / 4;
+            uint32_t this_mask = (1u << 0);
+            int c_has_int[32] = {0};
+            int64_t c_int[32] = {0};
+            for (size_t k = 0; k < ccnt; k++) {
+                uint32_t ins = cinsts[k];
+                uint32_t rd = ins & 0x1F;
+                if ((ins & 0xFC000000) == 0x94000000 || (ins & 0xFFFFFC1F) == 0xD63F0000) {
+                    this_mask &= ~0x7FFFFu; // clear caller-saved X0..X18
+                    for (int r = 0; r <= 18; r++) c_has_int[r] = 0;
+                    continue;
+                }
+                // MOV Xd, Xm / Wd, Wm
+                if ((ins & 0x7FE003E0) == 0x2A0003E0) {
+                    uint32_t rm = (ins >> 16) & 0x1F;
+                    if (rm == 31) {
+                        c_has_int[rd] = 1; c_int[rd] = 0;
+                        this_mask &= ~(1u << rd);
+                    } else {
+                        if ((ins & 0x80000000) && (this_mask & (1u << rm))) this_mask |= (1u << rd);
+                        else this_mask &= ~(1u << rd);
+                        c_has_int[rd] = c_has_int[rm]; c_int[rd] = c_int[rm];
+                    }
+                    continue;
+                }
+                // MOVZ / MOVN / MOVK
+                if ((ins & 0xFF800000) == 0x52800000 || (ins & 0xFF800000) == 0xD2800000) {
+                    uint32_t hw = (ins >> 21) & 0x3; uint64_t imm16 = (ins >> 5) & 0xFFFF;
+                    uint64_t val = imm16 << (hw * 16);
+                    c_has_int[rd] = 1;
+                    c_int[rd] = ((ins & 0x80000000) == 0) ? (int64_t)(int32_t)(uint32_t)val : (int64_t)val;
+                    this_mask &= ~(1u << rd);
+                    continue;
+                }
+                if ((ins & 0xFF800000) == 0x12800000 || (ins & 0xFF800000) == 0x92800000) {
+                    uint32_t hw = (ins >> 21) & 0x3; uint64_t imm16 = (ins >> 5) & 0xFFFF;
+                    c_has_int[rd] = 1;
+                    c_int[rd] = (ins & 0x80000000) ? (int64_t)(~(imm16 << (hw * 16))) : (int32_t)(~(uint32_t)(((uint32_t)imm16) << (hw * 16)));
+                    this_mask &= ~(1u << rd);
+                    continue;
+                }
+                if (((ins & 0xFF800000) == 0x72800000 || (ins & 0xFF800000) == 0xF2800000) && c_has_int[rd]) {
+                    uint32_t hw = (ins >> 21) & 0x3; uint64_t imm16 = (ins >> 5) & 0xFFFF;
+                    uint64_t mask = ~(((uint64_t)0xFFFF) << (hw * 16));
+                    uint64_t val = (((uint64_t)c_int[rd]) & mask) | (imm16 << (hw * 16));
+                    c_int[rd] = ((ins & 0x80000000) == 0) ? (int64_t)(int32_t)(uint32_t)val : (int64_t)val;
+                    continue;
+                }
+                // STR Wt, [Xn, #uimm12*4] or STUR Wt, [Xn, #simm9]
+                if ((ins & 0xFFC00000) == 0xB9000000 || (ins & 0xFFE00C00) == 0xB8000000) {
+                    uint32_t rn = (ins >> 5) & 0x1F;
+                    int foff = ((ins & 0xFFC00000) == 0xB9000000)
+                        ? (int)(((ins >> 10) & 0xFFF) << 2)
+                        : ((((int)((ins >> 12) & 0x1FF)) & 0x100) ? ((int)((ins >> 12) & 0x1FF) - 0x200) : (int)((ins >> 12) & 0x1FF));
+                    if (rn < 31 && (this_mask & (1u << rn)) && foff == target_off) {
+                        if (rd == 31 || c_has_int[rd]) {
+                            int32_t v = (rd == 31) ? 0 : (int32_t)c_int[rd];
+                            if (found && v != found_val) { ambiguous = 1; break; }
+                            found_val = v; found = 1;
+                        } else {
+                            ambiguous = 1; break;
+                        }
+                    }
+                    continue;
+                }
+                uint32_t w1 = 31, w2 = 31;
+                if (instruction_writes_reg(ins, &w1, &w2)) {
+                    if (w1 < 31) { c_has_int[w1] = 0; this_mask &= ~(1u << w1); }
+                    if (w2 < 31) { c_has_int[w2] = 0; this_mask &= ~(1u << w2); }
+                }
+            }
+        }
+    }
+    if (found && !ambiguous) {
+        *out_val = found_val;
+        return 1;
+    }
+    return 0;
+}
+
 static void analyze_call_site(ElfContext *ctx, const uint32_t *insts, size_t cnt, uint64_t seg_v, size_t i, size_t add_idx, uint32_t preg, PropQuery *q) {
     size_t bl_idx = 0; int is_vcall = 0, api_type = API_TYPE_NONE, mid_call_cnt = 0, sso_copied = 0;
     int is_prop_get_3arg = 0;
@@ -804,6 +979,12 @@ static void analyze_call_site(ElfContext *ctx, const uint32_t *insts, size_t cnt
 
         // 2. Начало следующей функции ARM64 (пролог)
         if (cand == 0xD503233F || cand == 0xD503237F) break; // PACIASP / PACIBSP (prologue)
+
+        // GOT pointer dereference for cross-SO exported const char* (LDR Xd, [cur_reg, #0])
+        if (q->is_got_ptr && (cand & 0xFFC00000) == 0xF9400000 && ((cand >> 5) & 0x1F) == cur_reg && ((cand >> 10) & 0xFFF) == 0) {
+            cur_reg = cand & 0x1F;
+            continue;
+        }
 
         // Отслеживаем чтение байт строки из cur_reg (векторизованное копирование Clang SSO std::string: LDR/LDP/LDUR)
         uint32_t rn = (cand >> 5) & 0x1F;
@@ -955,6 +1136,12 @@ static void analyze_call_site(ElfContext *ctx, const uint32_t *insts, size_t cnt
     if (!bl_idx) return;
     
     q->status = 2;
+    if (api_type == API_TYPE_SET) {
+        if (!q->res[0] || !strcmp(q->res, "NOT_A_PROPERTY")) {
+            strcpy(q->res, "DYNAMIC_SETTER");
+        }
+        return;
+    }
     if (is_vcall) {
         // Qualcomm SDM / HAL GetProperty(this, key, &val): check if slot &val in X2 was pre-initialized
         int slot_base = -1; // 31 for SP, 29 for FP (X29)
@@ -1088,9 +1275,25 @@ static void analyze_call_site(ElfContext *ctx, const uint32_t *insts, size_t cnt
     int reg_stk_base[32] = {0}, reg_stk_off[32] = {0};
     int slot_stk_base = 0, slot_stk_off = 0; uint64_t slot_v = 0;
     int had_mid_bl = 0;
+    uint64_t all_page[32] = {0};
+    uint8_t q_bytes[32][16];
+    int q_valid[32] = {0};
+    struct { int base; int off; int32_t val; int valid; } obj_f[64];
+    int obj_fcnt = 0;
+    int reg_ldr_base[32]; int reg_ldr_off[32] = {0};
+    for (int r = 0; r < 32; r++) reg_ldr_base[r] = -1;
     size_t scan_start = (i >= 96) ? i - 96 : 0;
     for (size_t k = scan_start; k < bl_idx; k++) {
         uint32_t cur = insts[k], rd = cur & 0x1F;
+        // Function boundary reset inside backward scan window
+        if ((cur & 0xFFFFFC1F) == 0xD65F0000 || cur == 0xD503233F || cur == 0xD503237F) {
+            for (int r = 0; r < 32; r++) {
+                has_int[r] = 0; has_v[r] = 0; r_v_alt[r] = 0; r_page[r] = 0; all_page[r] = 0;
+                reg_stk_base[r] = 0; reg_stk_off[r] = 0; q_valid[r] = 0; reg_ldr_base[r] = -1;
+            }
+            obj_fcnt = 0;
+            continue;
+        }
         if (k > add_idx && ((cur & 0xFC000000) == 0x94000000 || (cur & 0xFFFFFC1F) == 0xD63F0000)) {
             // Если перед вызовом GetProperty был промежуточный вызов конструктора std::string,
             // проверяем, не инициализировался ли stack slot (&this в X0) строкой из X1/X2
@@ -1104,7 +1307,8 @@ static void analyze_call_site(ElfContext *ctx, const uint32_t *insts, size_t cnt
                 slot_v = r_v[2];
             }
             // Сбрасываем только X0 (this/ret), сохраняя подготовленные W1/W2 значения дефолта
-            has_int[0] = 0; has_v[0] = 0; r_v_alt[0] = 0; r_page[0] = 0; reg_stk_base[0] = 0; reg_stk_off[0] = 0;
+            has_int[0] = 0; has_v[0] = 0; r_v_alt[0] = 0; r_page[0] = 0; all_page[0] = 0; reg_stk_base[0] = 0; reg_stk_off[0] = 0; reg_ldr_base[0] = -1;
+            for (int r = 0; r < 8; r++) q_valid[r] = 0;
             had_mid_bl = 1;
             continue;
         }
@@ -1132,7 +1336,9 @@ static void analyze_call_site(ElfContext *ctx, const uint32_t *insts, size_t cnt
                     }
                 }
             }
-            for (int r = 0; r <= 18; r++) { has_int[r] = 0; has_v[r] = 0; r_v_alt[r] = 0; r_page[r] = 0; reg_stk_base[r] = 0; reg_stk_off[r] = 0; }
+            for (int r = 0; r <= 18; r++) { has_int[r] = 0; has_v[r] = 0; r_v_alt[r] = 0; r_page[r] = 0; all_page[r] = 0; reg_stk_base[r] = 0; reg_stk_off[r] = 0; reg_ldr_base[r] = -1; }
+            for (int r = 0; r < 8; r++) q_valid[r] = 0;
+            for (int f = 0; f < obj_fcnt; f++) { if (obj_f[f].base <= 18) obj_f[f].valid = 0; }
             if (is_chained_prop) {
                 has_int[0] = saved_has_int;
                 r_int[0] = saved_r_int;
@@ -1205,10 +1411,101 @@ static void analyze_call_site(ElfContext *ctx, const uint32_t *insts, size_t cnt
             continue;
         }
 
+        // SIMD & Object field tracking (Pattern A: vectorized member initializers + object field defaults)
+        if ((cur & 0xBFFFFFE0) == 0x2F00E400 || (cur & 0xBFFFFFE0) == 0x0F000400 || (cur & 0xBFFFFFE0) == 0x0F00E400) {
+            memset(q_bytes[rd], 0, 16); q_valid[rd] = 1; continue;
+        }
+        if ((cur & 0xBFE0FC00) == 0x2E201C00) {
+            uint32_t vn = (cur >> 5) & 0x1F, vm = (cur >> 16) & 0x1F;
+            if (vn == vm) { memset(q_bytes[rd], 0, 16); q_valid[rd] = 1; } else q_valid[rd] = 0;
+            continue;
+        }
+        if ((cur & 0xFFC00000) == 0x3DC00000) { // LDR Qt, [Xn, #uimm12*16]
+            uint32_t rn = (cur >> 5) & 0x1F;
+            uint64_t off = ((uint64_t)((cur >> 10) & 0xFFF)) << 4;
+            q_valid[rd] = 0;
+            if (all_page[rn] != 0) {
+                const uint8_t *p = (const uint8_t *)resolve_vaddr_bounded(ctx, all_page[rn] + off, 16);
+                if (p) { memcpy(q_bytes[rd], p, 16); q_valid[rd] = 1; }
+            }
+            continue;
+        }
+        if ((cur & 0xFFC00000) == 0x3D800000 || (cur & 0xFFE00C00) == 0x3C800000 || (cur & 0xFFC00000) == 0xAD000000) {
+            // STR Qt / STUR Qt / STP Qt1, Qt2 -> 4x int32 slots
+            int is_stp = ((cur & 0xFFC00000) == 0xAD000000);
+            uint32_t rn = (cur >> 5) & 0x1F;
+            int base_off = 0;
+            if ((cur & 0xFFC00000) == 0x3D800000) base_off = (int)(((cur >> 10) & 0xFFF) << 4);
+            else if ((cur & 0xFFE00C00) == 0x3C800000) { base_off = (int)((cur >> 12) & 0x1FF); if (base_off & 0x100) base_off -= 0x200; }
+            else { base_off = (int)((cur >> 15) & 0x7F); if (base_off & 0x40) base_off -= 0x80; base_off <<= 4; }
+            uint32_t qregs[2] = { rd, (cur >> 10) & 0x1F };
+            int nq = is_stp ? 2 : 1;
+            for (int qi = 0; qi < nq; qi++) {
+                uint32_t qr = qregs[qi];
+                for (int lane = 0; lane < 4; lane++) {
+                    int foff = base_off + qi * 16 + lane * 4;
+                    int32_t fval = 0;
+                    if (q_valid[qr]) memcpy(&fval, q_bytes[qr] + lane * 4, 4);
+                    int found = -1;
+                    for (int f = 0; f < obj_fcnt; f++) {
+                        if (obj_f[f].base == (int)rn && obj_f[f].off == foff) { found = f; break; }
+                    }
+                    if (found < 0 && obj_fcnt < 64 && q_valid[qr]) found = obj_fcnt++;
+                    if (found >= 0) {
+                        obj_f[found].base = (int)rn; obj_f[found].off = foff;
+                        obj_f[found].val = fval; obj_f[found].valid = q_valid[qr] ? 1 : 0;
+                    }
+                }
+            }
+            continue;
+        }
+        if ((cur & 0xFFC00000) == 0xB9000000 || (cur & 0xFFE00C00) == 0xB8000000) { // STR/STUR Wt, [Xn, #off]
+            uint32_t rn = (cur >> 5) & 0x1F;
+            int foff = ((cur & 0xFFC00000) == 0xB9000000)
+                ? (int)(((cur >> 10) & 0xFFF) << 2)
+                : ((((int)((cur >> 12) & 0x1FF)) & 0x100) ? ((int)((cur >> 12) & 0x1FF) - 0x200) : (int)((cur >> 12) & 0x1FF));
+            int is_known = (rd == 31 || has_int[rd]);
+            int32_t fval = (rd == 31) ? 0 : (int32_t)r_int[rd];
+            int found = -1;
+            for (int f = 0; f < obj_fcnt; f++) {
+                if (obj_f[f].base == (int)rn && obj_f[f].off == foff) { found = f; break; }
+            }
+            if (found < 0 && obj_fcnt < 64 && is_known) found = obj_fcnt++;
+            if (found >= 0) {
+                obj_f[found].base = (int)rn; obj_f[found].off = foff;
+                obj_f[found].val = fval; obj_f[found].valid = is_known ? 1 : 0;
+            }
+            continue;
+        }
+        if ((cur & 0xFFC00000) == 0xB9400000 || (cur & 0xFFE00C00) == 0xB8400000) { // LDR/LDUR Wt, [Xn, #off]
+            uint32_t rn = (cur >> 5) & 0x1F;
+            int foff = ((cur & 0xFFC00000) == 0xB9400000)
+                ? (int)(((cur >> 10) & 0xFFF) << 2)
+                : ((((int)((cur >> 12) & 0x1FF)) & 0x100) ? ((int)((cur >> 12) & 0x1FF) - 0x200) : (int)((cur >> 12) & 0x1FF));
+            reg_stk_base[rd] = 0; reg_stk_off[rd] = 0; all_page[rd] = 0; has_v[rd] = 0;
+            reg_ldr_base[rd] = (int)rn; reg_ldr_off[rd] = foff;
+            for (int f = 0; f < obj_fcnt; f++) { if (obj_f[f].base == (int)rd) obj_f[f].valid = 0; }
+            int hit = 0;
+            for (int f = 0; f < obj_fcnt; f++) {
+                if (obj_f[f].valid && obj_f[f].base == (int)rn && obj_f[f].off == foff) {
+                    has_int[rd] = 1; r_int[rd] = (int64_t)obj_f[f].val; hit = 1; break;
+                }
+            }
+            if (!hit) has_int[rd] = 0;
+            continue;
+        }
+
         uint32_t wr1 = 31, wr2 = 31;
         if (instruction_writes_reg(cur, &wr1, &wr2)) {
-            if (wr1 < 32) { reg_stk_base[wr1] = 0; reg_stk_off[wr1] = 0; }
-            if (wr2 < 32) { reg_stk_base[wr2] = 0; reg_stk_off[wr2] = 0; }
+            if (wr1 < 32) {
+                reg_stk_base[wr1] = 0; reg_stk_off[wr1] = 0; reg_ldr_base[wr1] = -1;
+                if ((cur & 0x9F000000) != 0x90000000) all_page[wr1] = 0;
+                for (int f = 0; f < obj_fcnt; f++) { if (obj_f[f].base == (int)wr1) obj_f[f].valid = 0; }
+            }
+            if (wr2 < 32) {
+                reg_stk_base[wr2] = 0; reg_stk_off[wr2] = 0; reg_ldr_base[wr2] = -1; all_page[wr2] = 0;
+                for (int f = 0; f < obj_fcnt; f++) { if (obj_f[f].base == (int)wr2) obj_f[f].valid = 0; }
+            }
         }
 
         if ((cur & 0xFFFFFFE0) == 0x2A1F03E0 || (cur & 0xFFFFFFE0) == 0xAA1F03E0) { has_int[rd] = 1; r_int[rd] = 0; has_v[rd] = 0; }
@@ -1231,9 +1528,11 @@ static void analyze_call_site(ElfContext *ctx, const uint32_t *insts, size_t cnt
             int64_t m = (int64_t)((((cur >> 5) & 0x7FFFF) << 2) | ((cur >> 29) & 0x3)); if (m & 0x100000) m -= 0x200000;
             r_v[rd] = (seg_v + k * 4) + m; has_v[rd] = 1; r_v_alt[rd] = 0; has_int[rd] = 0;
         } else if ((cur & 0x9F000000) == 0x90000000) {
+            int64_t m = (int64_t)((((cur >> 5) & 0x7FFFF) << 2) | ((cur >> 29) & 0x3)); if (m & 0x100000) m -= 0x200000;
+            uint64_t pg_va = ((seg_v + k * 4) & ~0xFFFULL) + (m << 12);
+            all_page[rd] = pg_va;
             if (k >= i || rd >= 19) {
-                int64_t m = (int64_t)((((cur >> 5) & 0x7FFFF) << 2) | ((cur >> 29) & 0x3)); if (m & 0x100000) m -= 0x200000;
-                r_page[rd] = ((seg_v + k * 4) & ~0xFFFULL) + (m << 12); has_v[rd] = 0;
+                r_page[rd] = pg_va; has_v[rd] = 0;
             }
         } else if ((cur & 0xFF800000) == 0x91000000 && r_page[(cur >> 5) & 0x1F]) {
             r_v[rd] = r_page[(cur >> 5) & 0x1F] + ((cur >> 10) & 0xFFF); has_v[rd] = 1; r_v_alt[rd] = 0; has_int[rd] = 0;
@@ -1260,6 +1559,106 @@ static void analyze_call_site(ElfContext *ctx, const uint32_t *insts, size_t cnt
                 } else {
                     snprintf(q->res, sizeof(q->res), "DEFAULT_INT: %lld", (long long)r_int[r]);
                 }
+                return;
+            }
+        }
+        // Pattern F: switch/branch discriminant + CSET W1/W2, cond before property_get_int/bool
+        int def_r = first_r;
+        int cset_cond = -1;
+        size_t cset_idx = 0;
+        for (size_t b = 1; b <= 6 && bl_idx >= b; b++) {
+            uint32_t bi = insts[bl_idx - b];
+            // CSET Wd/Xd, cond is CSINC Wd/Xd, WZR, WZR, inv(cond): (bi & 0x7FE00C00) == 0x1A800400, rn=31, rm=31
+            if ((bi & 0x7FE00C00) == 0x1A800400 && (bi & 0x1F) == (uint32_t)def_r &&
+                ((bi >> 5) & 0x1F) == 31 && ((bi >> 16) & 0x1F) == 31) {
+                cset_cond = (int)(((bi >> 12) & 0xF) ^ 1);
+                cset_idx = bl_idx - b;
+                break;
+            }
+            uint32_t w1 = 31, w2 = 31;
+            if (instruction_writes_reg(bi, &w1, &w2) && (w1 == (uint32_t)def_r || w2 == (uint32_t)def_r)) break;
+        }
+        if (cset_cond >= 0 && cset_idx > 0) {
+            int cmp_reg = -1;
+            int64_t cmp_imm = 0;
+            for (size_t b = 1; b <= 6 && cset_idx >= b; b++) {
+                uint32_t bi = insts[cset_idx - b];
+                // CMP Wn/Xn, #imm12 (SUBS WZR/XZR, Wn/Xn, #imm12)
+                if ((bi & 0x7F80001F) == 0x7100001F) {
+                    cmp_reg = (int)((bi >> 5) & 0x1F);
+                    cmp_imm = (int64_t)(((bi >> 10) & 0xFFF) << (((bi >> 22) & 1) ? 12 : 0));
+                    break;
+                }
+                // Stop if another flag-setting instruction intervenes
+                if ((bi & 0x7F800000) == 0x31000000 || (bi & 0x7F800000) == 0x71000000 ||
+                    (bi & 0x7F800000) == 0x72000000 || (bi & 0x7F200000) == 0x6A000000 ||
+                    (bi & 0x7F200000) == 0x2B000000 || (bi & 0x7F200000) == 0x6B000000) break;
+            }
+            if (cmp_reg >= 0 && cmp_reg < 31) {
+                int has_disc = 0;
+                int64_t disc_val = 0;
+                size_t lb = (add_idx > 64) ? (add_idx - 64) : 0;
+                for (size_t p = add_idx; p > lb; p--) {
+                    size_t bi_idx = p - 1;
+                    uint32_t bi = insts[bi_idx];
+                    if ((bi & 0xFFFFFC1F) == 0xD65F0000 || bi == 0xD503233F || bi == 0xD503237F) break;
+                    if ((bi & 0xFF000010) == 0x54000000) { // B.cond
+                        uint32_t bcond = bi & 0xF;
+                        int32_t s19 = (bi >> 5) & 0x7FFFF;
+                        if (s19 & 0x40000) s19 -= 0x80000;
+                        int64_t tgt = (int64_t)bi_idx + s19;
+                        int matched_branch = 0;
+                        // Case 1: fallthrough of B.NE skipping past add_idx (nearest before add_idx)
+                        if (bcond == 0x1 && tgt > (int64_t)add_idx && (add_idx - bi_idx) <= 12) {
+                            matched_branch = 1;
+                        }
+                        // Case 2: B.EQ jumping to block immediately before add_idx
+                        else if (bcond == 0x0 && tgt <= (int64_t)add_idx && ((int64_t)add_idx - tgt) <= 12) {
+                            matched_branch = 1;
+                        }
+                        if (matched_branch) {
+                            // Find CMP cmp_reg, #V feeding this branch (up to 32 insts back, no flag clobber)
+                            size_t c_lb = (bi_idx > 32) ? (bi_idx - 32) : 0;
+                            for (size_t cp = bi_idx; cp > c_lb; cp--) {
+                                uint32_t ci = insts[cp - 1];
+                                if ((ci & 0xFFFFFC1F) == 0xD65F0000 || ci == 0xD503233F || ci == 0xD503237F) break;
+                                if ((ci & 0x7F80001F) == 0x7100001F) {
+                                    if ((int)((ci >> 5) & 0x1F) == cmp_reg) {
+                                        disc_val = (int64_t)(((ci >> 10) & 0xFFF) << (((ci >> 22) & 1) ? 12 : 0));
+                                        has_disc = 1;
+                                    }
+                                    break;
+                                }
+                                if ((ci & 0x7F800000) == 0x31000000 || (ci & 0x7F800000) == 0x71000000 ||
+                                    (ci & 0x7F800000) == 0x72000000 || (ci & 0x7F200000) == 0x6A000000 ||
+                                    (ci & 0x7F200000) == 0x2B000000 || (ci & 0x7F200000) == 0x6B000000) break;
+                            }
+                            if (has_disc) break;
+                        }
+                    }
+                }
+                if (has_disc) {
+                    int eval = -1;
+                    if (cset_cond == 0x0) eval = (disc_val == cmp_imm);
+                    else if (cset_cond == 0x1) eval = (disc_val != cmp_imm);
+                    else if (cset_cond == 0xB || cset_cond == 0x3) eval = (disc_val < cmp_imm);
+                    else if (cset_cond == 0xD || cset_cond == 0x9) eval = (disc_val <= cmp_imm);
+                    else if (cset_cond == 0xC || cset_cond == 0x8) eval = (disc_val > cmp_imm);
+                    else if (cset_cond == 0xA || cset_cond == 0x2) eval = (disc_val >= cmp_imm);
+                    if (eval >= 0) {
+                        if (api_type == API_TYPE_BOOL) strcpy(q->res, eval ? "DEFAULT_TRUE" : "DEFAULT_FALSE");
+                        else snprintf(q->res, sizeof(q->res), "DEFAULT_INT: %d", eval);
+                        return;
+                    }
+                }
+            }
+        }
+        // Pattern E: default loaded from C++ object field initialized in class constructor (LDR w1, [xThis, #off])
+        if (reg_ldr_base[def_r] >= 19 && reg_ldr_base[def_r] <= 28 && reg_ldr_off[def_r] > 0) {
+            int32_t ctor_val = 0;
+            if (resolve_ctor_field_default(ctx, seg_v + bl_idx * 4, reg_ldr_off[def_r], &ctor_val)) {
+                if (api_type == API_TYPE_BOOL) strcpy(q->res, ctor_val ? "DEFAULT_TRUE" : "DEFAULT_FALSE");
+                else snprintf(q->res, sizeof(q->res), "DEFAULT_INT: %d", ctor_val);
                 return;
             }
         }
@@ -1297,7 +1696,7 @@ static void analyze_call_site(ElfContext *ctx, const uint32_t *insts, size_t cnt
     }
 
     // Check stack-allocated SSO std::string (e.g. android::base::GetProperty(key, ""))
-    if ((!q->res[0] || !strcmp(q->res, "NOT_A_PROPERTY")) && (api_type == API_TYPE_STR || api_type == API_TYPE_GENERIC)) {
+    if ((!q->res[0] || !strcmp(q->res, "NOT_A_PROPERTY") || !strcmp(q->res, "DYNAMIC_SETTER")) && (api_type == API_TYPE_STR || api_type == API_TYPE_GENERIC)) {
         int def_reg = first_r;
         if (reg_stk_base[def_reg] != 0) {
             int tb = reg_stk_base[def_reg];
@@ -1466,7 +1865,7 @@ static void analyze_call_site(ElfContext *ctx, const uint32_t *insts, size_t cnt
     }
 
     // Frontier 3: 3-argument property_get(X0, X1, X2) callee-saved default tracking
-    if ((!q->res[0] || !strcmp(q->res, "NOT_A_PROPERTY") || !strcmp(q->res, "DYNAMIC_DEFAULT")) && is_prop_get_3arg) {
+    if ((!q->res[0] || !strcmp(q->res, "NOT_A_PROPERTY") || !strcmp(q->res, "DYNAMIC_DEFAULT") || !strcmp(q->res, "DYNAMIC_SETTER")) && is_prop_get_3arg) {
         int x2_src_reg = -1;
         for (size_t b = 1; b <= 16 && bl_idx >= b; b++) {
             uint32_t bi = insts[bl_idx - b];
@@ -1520,8 +1919,99 @@ static void analyze_call_site(ElfContext *ctx, const uint32_t *insts, size_t cnt
         }
     }
 
+    // Pattern D: property_get(key, zeroed_buf, NULL) where return value w0 is discarded
+    if ((!q->res[0] || !strcmp(q->res, "NOT_A_PROPERTY") || !strcmp(q->res, "DYNAMIC_DEFAULT") || !strcmp(q->res, "DYNAMIC_SETTER")) &&
+        is_prop_get_3arg && has_int[2] && r_int[2] == 0 && (reg_stk_base[1] == 31 || reg_stk_base[1] == 29)) {
+        int buf_base = reg_stk_base[1];
+        int buf_off = reg_stk_off[1];
+        int buf_zeroed = 0;
+        int v_zero[32] = {0};
+        for (size_t s = scan_start; s < bl_idx; s++) {
+            uint32_t m = insts[s];
+            // MOVI Vd.2D/16B/4S, #0 or EOR Vd, Vn, Vn
+            if ((m & 0xBFFFFFE0) == 0x2F00E400 || (m & 0xBFFFFFE0) == 0x0F000400 || (m & 0xBFFFFFE0) == 0x0F00E400) {
+                v_zero[m & 0x1F] = 1;
+            } else if ((m & 0xBFE0FC00) == 0x2E201C00) {
+                uint32_t vd = m & 0x1F, vn = (m >> 5) & 0x1F, vm = (m >> 16) & 0x1F;
+                v_zero[vd] = (vn == vm) ? 1 : 0;
+            } else if ((m & 0xFFC00000) == 0x3D800000) { // STR Qt, [Xn, #uimm12*16]
+                uint32_t vt = m & 0x1F, rn = (m >> 5) & 0x1F;
+                int off = (int)(((m >> 10) & 0xFFF) << 4);
+                if ((int)rn == buf_base && v_zero[vt] && buf_off >= off && buf_off < off + 16) buf_zeroed = 1;
+            } else if ((m & 0xFFE00C00) == 0x3C800000) { // STUR Qt, [Xn, #simm9]
+                uint32_t vt = m & 0x1F, rn = (m >> 5) & 0x1F;
+                int off = (int)((m >> 12) & 0x1FF);
+                if (off & 0x100) off -= 0x200;
+                if ((int)rn == buf_base && v_zero[vt] && buf_off >= off && buf_off < off + 16) buf_zeroed = 1;
+            } else if ((m & 0xFFC00000) == 0xAD000000) { // STP Qt1, Qt2, [Xn, #simm7*16]
+                uint32_t vt1 = m & 0x1F, vt2 = (m >> 10) & 0x1F, rn = (m >> 5) & 0x1F;
+                int off = (int)((m >> 15) & 0x7F);
+                if (off & 0x40) off -= 0x80;
+                off <<= 4;
+                if ((int)rn == buf_base && ((v_zero[vt1] && buf_off >= off && buf_off < off + 16) ||
+                                            (v_zero[vt2] && buf_off >= off + 16 && buf_off < off + 32))) buf_zeroed = 1;
+            } else if ((m & 0xFFC003FF) == 0x390003FF || (m & 0xFFC003FF) == 0xB90003FF || (m & 0xFFC003FF) == 0xF90003FF) {
+                uint32_t rn = (m >> 5) & 0x1F;
+                int scale = ((m >> 30) & 0x3);
+                int off = (int)(((m >> 10) & 0xFFF) << scale);
+                if ((int)rn == buf_base && off == buf_off) buf_zeroed = 1;
+            } else if ((m & 0xFFE00C1F) == 0x3800001F || (m & 0xFFE00C1F) == 0xB800001F || (m & 0xFFE00C1F) == 0xF800001F) {
+                uint32_t rn = (m >> 5) & 0x1F;
+                int off = (int)((m >> 12) & 0x1FF);
+                if (off & 0x100) off -= 0x200;
+                if ((int)rn == buf_base && off == buf_off) buf_zeroed = 1;
+            }
+        }
+        if (buf_zeroed) {
+            int w0_discarded = 0;
+            for (size_t f = 1; f <= 8 && (bl_idx + f) < cnt; f++) {
+                uint32_t post = insts[bl_idx + f];
+                // Stop if control flow or call/return could consume w0
+                if ((post & 0xFFFFFC1F) == 0xD65F0000 || (post & 0xFC000000) == 0x94000000 ||
+                    (post & 0xFC000000) == 0x14000000 || (post & 0xFFFFFC1F) == 0xD63F0000) break;
+                // Check if w0/x0 is read by CBZ/CBNZ/TBZ/TBNZ
+                if (((post & 0x7E00001F) == 0x34000000) || ((post & 0x7E00001F) == 0x36000000)) break;
+                // Pure overwrite of x0/w0 without reading x0/w0:
+                // ADRP/ADR x0, MOVZ/MOVN x0/w0, #imm
+                if ((post & 0x9F00001F) == 0x90000000 || (post & 0x9F00001F) == 0x10000000 ||
+                    (post & 0x7F80001F) == 0x52800000 || (post & 0x7F80001F) == 0x12800000) {
+                    w0_discarded = 1;
+                    break;
+                }
+                // MOV x0/w0, xM/wM (with rm != 0)
+                if ((post & 0x7FE003FF) == 0x2A0003E0 && ((post >> 16) & 0x1F) != 0) {
+                    w0_discarded = 1;
+                    break;
+                }
+                // ADD/SUB x0/w0, xN/wN, #imm (with rn != 0)
+                if (((post & 0x7F80001F) == 0x11000000 || (post & 0x7F80001F) == 0x51000000) && ((post >> 5) & 0x1F) != 0) {
+                    w0_discarded = 1;
+                    break;
+                }
+                // LDR x0/w0, [xN, ...] (with rn != 0)
+                if (((post & 0xBFC0001F) == 0xB9400000) && ((post >> 5) & 0x1F) != 0) {
+                    w0_discarded = 1;
+                    break;
+                }
+                // Any instruction reading rn == 0 or rm == 0 or storing rt == 0 stops us
+                uint32_t rn = (post >> 5) & 0x1F;
+                uint32_t rm = (post >> 16) & 0x1F;
+                uint32_t rt = post & 0x1F;
+                // CMP/CMN/ADDS/SUBS/ANDS imm or reg with rn==0, or MOV/ORR/ADD/SUB reg with rn==0/rm==0, or store with rt==0
+                if (rn == 0 || ((post & 0x0A000000) == 0x0A000000 && rm == 0) ||
+                    (((post & 0x3B000000) == 0x39000000 || (post & 0x3B200C00) == 0x38000000) && ((post & 0x00400000) == 0) && rt == 0)) {
+                    break;
+                }
+            }
+            if (w0_discarded) {
+                strcpy(q->res, "DEFAULT_STR: \"\"");
+                return;
+            }
+        }
+    }
+
     // Fallback branch analysis for 2-argument property getters (__system_property_get)
-    if (!q->res[0] || !strcmp(q->res, "NOT_A_PROPERTY") || !strcmp(q->res, "DYNAMIC_DEFAULT")) {
+    if (!q->res[0] || !strcmp(q->res, "NOT_A_PROPERTY") || !strcmp(q->res, "DYNAMIC_DEFAULT") || !strcmp(q->res, "DYNAMIC_SETTER")) {
         // 1. Branchless CSEL fallback check
         int64_t post_r_int[32] = {0}; int post_has_int[32] = {0}, post_has_v[32] = {0}, post_has_page[32] = {0};
         uint64_t post_r_page[32] = {0}, post_r_v[32] = {0}, post_r_v_alt[32] = {0};
@@ -1581,6 +2071,89 @@ static void analyze_call_site(ElfContext *ctx, const uint32_t *insts, size_t cnt
                 } else if (post_has_v[prm]) {
                     post_has_v[prd] = 1; post_r_v[prd] = post_r_v[prm]; post_r_v_alt[prd] = 0;
                 }
+            }
+        }
+
+        // Pattern B: static .data/.bss global initialized before conditional property_get(..., NULL) -> strtoul/atoi -> STR to global
+        if (api_type == API_TYPE_STR && (!is_prop_get_3arg || (has_int[2] && r_int[2] == 0))) {
+            for (size_t f = 1; f <= 4 && (bl_idx + f) < cnt; f++) {
+                uint32_t post = insts[bl_idx + f];
+                if ((post & 0xFFFFFC1F) == 0xD65F0000) break;
+                int is_skip = 0;
+                int32_t simm19 = 0;
+                if ((post & 0xFF00001F) == 0x34000000) {
+                    simm19 = (post >> 5) & 0x7FFFF;
+                    is_skip = 1;
+                } else if ((post & 0xFF000000) == 0x54000000) {
+                    uint32_t cond = post & 0x0F;
+                    if (cond == 0xB || cond == 0xD || cond == 0x3 || cond == 0x9 || cond == 0x0) {
+                        simm19 = (post >> 5) & 0x7FFFF;
+                        is_skip = 1;
+                    }
+                }
+                if (!is_skip) continue;
+                if (simm19 & 0x40000) simm19 -= 0x80000;
+                size_t tgt_idx = bl_idx + f + simm19;
+                if (tgt_idx <= bl_idx + f || tgt_idx >= cnt || simm19 > 48) break;
+                size_t conv_idx = 0;
+                for (size_t c = bl_idx + f + 1; c < tgt_idx; c++) {
+                    uint32_t ci = insts[c];
+                    if ((ci & 0xFC000000) == 0x94000000) {
+                        int32_t cimm = ci & 0x03FFFFFF;
+                        if (cimm & 0x02000000) cimm -= 0x04000000;
+                        uint64_t ctarget = seg_v + (c * 4) + (cimm << 2);
+                        const char *cfn = get_vaddr_symbol_name(ctx, ctarget);
+                        if (cfn && (strstr(cfn, "strtoul") || strstr(cfn, "strtol") || strstr(cfn, "strtoll") ||
+                                    strstr(cfn, "strtoull") || strstr(cfn, "atoi") || strstr(cfn, "atol"))) {
+                            conv_idx = c;
+                            break;
+                        }
+                    }
+                }
+                if (conv_idx) {
+                    uint32_t val_mask = (1u << 0);
+                    uint64_t g_page[32] = {0};
+                    for (size_t c = conv_idx + 1; c < tgt_idx; c++) {
+                        uint32_t ci = insts[c];
+                        // ADRP Xd, page
+                        if ((ci & 0x9F000000) == 0x90000000) {
+                            uint32_t crd = ci & 0x1F;
+                            int64_t m = (int64_t)((((ci >> 5) & 0x7FFFF) << 2) | ((ci >> 29) & 0x3));
+                            if (m & 0x100000) m -= 0x200000;
+                            g_page[crd] = ((seg_v + c * 4) & ~0xFFFULL) + (m << 12);
+                            val_mask &= ~(1u << crd);
+                            continue;
+                        }
+                        // MOV Xd/Wd, Xm/Wm
+                        if ((ci & 0x7FE003E0) == 0x2A0003E0) {
+                            uint32_t crd = ci & 0x1F, crm = (ci >> 16) & 0x1F;
+                            if (crm != 31 && (val_mask & (1u << crm))) val_mask |= (1u << crd);
+                            else val_mask &= ~(1u << crd);
+                            g_page[crd] = (crm != 31) ? g_page[crm] : 0;
+                            continue;
+                        }
+                        // STR Wt, [Xn, #uimm12*4] or STR Xt, [Xn, #uimm12*8]
+                        if ((ci & 0xFFC00000) == 0xB9000000 || (ci & 0xFFC00000) == 0xF9000000) {
+                            uint32_t rt = ci & 0x1F, rn = (ci >> 5) & 0x1F;
+                            uint32_t scale = ((ci & 0xFFC00000) == 0xF9000000) ? 3 : 2;
+                            if ((val_mask & (1u << rt)) && g_page[rn] != 0) {
+                                uint64_t g_va = g_page[rn] + (((uint64_t)((ci >> 10) & 0xFFF)) << scale);
+                                int32_t init_val = 0;
+                                if (read_elf_static_int32(ctx, g_va, &init_val)) {
+                                    snprintf(q->res, sizeof(q->res), "DEFAULT_INT: %d", init_val);
+                                    return;
+                                }
+                            }
+                            continue;
+                        }
+                        uint32_t w1 = 31, w2 = 31;
+                        if (instruction_writes_reg(ci, &w1, &w2)) {
+                            if (w1 < 31) { val_mask &= ~(1u << w1); g_page[w1] = 0; }
+                            if (w2 < 31) { val_mask &= ~(1u << w2); g_page[w2] = 0; }
+                        }
+                    }
+                }
+                break;
             }
         }
 
@@ -1669,7 +2242,7 @@ static void analyze_call_site(ElfContext *ctx, const uint32_t *insts, size_t cnt
             }
         }
     }
-    if (!q->res[0] || !strcmp(q->res, "NOT_A_PROPERTY")) {
+    if (!q->res[0] || !strcmp(q->res, "NOT_A_PROPERTY") || !strcmp(q->res, "DYNAMIC_SETTER")) {
         strcpy(q->res, "DYNAMIC_DEFAULT");
     }
 }
@@ -1723,7 +2296,20 @@ static void execute_queries(ElfContext *ctx, PropQuery *queries, int num_props, 
                         uint32_t h = (uint32_t)((full ^ (full >> 12) ^ (full >> 24)) * 2654435761u) & (htsz - 1);
                         while (vht[h] != -1) {
                             int m = vht[h];
-                            if ((queries[m].status == 1 || (queries[m].status == 2 && !strncmp(queries[m].res, "DYNAMIC_DEFAULT", 15))) && queries[m].vaddr == full) {
+                            if (!queries[m].is_got_ptr && (queries[m].status == 1 || (queries[m].status == 2 && (!strncmp(queries[m].res, "DYNAMIC_DEFAULT", 15) || !strcmp(queries[m].res, "DYNAMIC_SETTER")))) && queries[m].vaddr == full) {
+                                int was_st = queries[m].status;
+                                analyze_call_site(ctx, insts, icnt, seg_v, i, i + d, ca & 0x1F, &queries[m]);
+                                if (was_st == 1 && queries[m].status == 2) active--;
+                            }
+                            h = (h + 1) & (htsz - 1);
+                        }
+                    } else if ((ca & 0xFFC00000) == 0xF9400000 && ((ca >> 5) & 0x1F) == rd) {
+                        uint64_t full = cpage + (((uint64_t)((ca >> 10) & 0xFFF)) << 3);
+                        if (full < min_v || full > max_v) continue;
+                        uint32_t h = (uint32_t)((full ^ (full >> 12) ^ (full >> 24)) * 2654435761u) & (htsz - 1);
+                        while (vht[h] != -1) {
+                            int m = vht[h];
+                            if (queries[m].is_got_ptr && (queries[m].status == 1 || (queries[m].status == 2 && (!strncmp(queries[m].res, "DYNAMIC_DEFAULT", 15) || !strcmp(queries[m].res, "DYNAMIC_SETTER")))) && queries[m].vaddr == full) {
                                 int was_st = queries[m].status;
                                 analyze_call_site(ctx, insts, icnt, seg_v, i, i + d, ca & 0x1F, &queries[m]);
                                 if (was_st == 1 && queries[m].status == 2) active--;
@@ -1740,7 +2326,7 @@ static void execute_queries(ElfContext *ctx, PropQuery *queries, int num_props, 
                 uint32_t h = (uint32_t)((dt ^ (dt >> 12) ^ (dt >> 24)) * 2654435761u) & (htsz - 1);
                 while (vht[h] != -1) {
                     int m = vht[h];
-                    if ((queries[m].status == 1 || (queries[m].status == 2 && !strncmp(queries[m].res, "DYNAMIC_DEFAULT", 15))) && queries[m].vaddr == dt) {
+                    if ((queries[m].status == 1 || (queries[m].status == 2 && (!strncmp(queries[m].res, "DYNAMIC_DEFAULT", 15) || !strcmp(queries[m].res, "DYNAMIC_SETTER")))) && queries[m].vaddr == dt) {
                             int was_st = queries[m].status;
                         analyze_call_site(ctx, insts, icnt, seg_v, i, i, rd, &queries[m]);
                         if (was_st == 1 && queries[m].status == 2) active--;
@@ -1912,7 +2498,7 @@ static void execute_queries(ElfContext *ctx, PropQuery *queries, int num_props, 
                             }
                             if (has_prop_call == 1) {
                                 queries[m].status = 2;
-                                strcpy(queries[m].res, "DYNAMIC_DEFAULT");
+                                strcpy(queries[m].res, (prop_api_type == API_TYPE_SET) ? "DYNAMIC_SETTER" : "DYNAMIC_DEFAULT");
                                 // Frontier 1: Extract default from loop instructions before call_idx
                                 if (call_idx > 0) {
                                     for (size_t j = 1; j <= 8 && call_idx >= j; j++) {
@@ -1996,6 +2582,166 @@ static inline int is_valid_rust_str_slice(const uint8_t *s, size_t len) {
 }
 
 static uint64_t g_seen_ino[16384];
+
+typedef struct { char *sym; char *prop; } XsoSym;
+static XsoSym *g_xso_syms = NULL;
+static int g_xso_cnt = 0, g_xso_cap = 0, g_xso_hsize = 0;
+static int *g_xso_ht = NULL;
+
+static inline int64_t read_sleb128_buf(const uint8_t **p, const uint8_t *end) {
+    int64_t res = 0; int shift = 0; uint8_t b = 0;
+    while (*p < end) {
+        b = *(*p)++;
+        res |= ((int64_t)(b & 0x7F)) << shift;
+        shift += 7;
+        if (!(b & 0x80)) break;
+        if (shift >= 64) break;
+    }
+    if (shift < 64 && (b & 0x40)) res |= (~0LL << shift);
+    return res;
+}
+
+static int lookup_xso_sym(const char *sym) {
+    if (!g_xso_ht || !sym || !sym[0]) return -1;
+    uint32_t h = fnv1a(sym) & (g_xso_hsize - 1);
+    while (g_xso_ht[h] != -1) {
+        int idx = g_xso_ht[h];
+        if (!strcmp(g_xso_syms[idx].sym, sym)) return idx;
+        h = (h + 1) & (g_xso_hsize - 1);
+    }
+    return -1;
+}
+
+static void collect_xso_exports(void) {
+    if (g_num_files < 2) return;
+    for (int fi = 0; fi < g_num_files; fi++) {
+        int fd = open(g_files[fi], O_RDONLY);
+        if (fd < 0) continue;
+        struct stat st;
+        if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(Elf64_Ehdr)) { close(fd); continue; }
+        size_t size = (size_t)st.st_size;
+        const uint8_t *data = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+        close(fd);
+        if (data == MAP_FAILED) continue;
+        Elf64_Ehdr *ehdr = (Elf64_Ehdr *)data;
+        if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) || ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
+            !is_valid_range(data, size, data + ehdr->e_phoff, (size_t)ehdr->e_phnum * sizeof(Elf64_Phdr))) {
+            munmap((void *)data, size); continue;
+        }
+        Elf64_Phdr *phdr = (Elf64_Phdr *)(data + ehdr->e_phoff);
+        ElfContext ctx;
+        init_elf_context(&ctx, data, size, ehdr, phdr);
+        if (ctx.syms && ctx.dynstr && ctx.sym_count > 0) {
+            for (size_t s = 0; s < ctx.sym_count; s++) {
+                if (!is_valid_range(data, size, &ctx.syms[s], sizeof(Elf64_Sym))) break;
+                const Elf64_Sym *sym = &ctx.syms[s];
+                if (sym->st_shndx == SHN_UNDEF || ELF64_ST_TYPE(sym->st_info) != STT_OBJECT ||
+                    sym->st_size != 8 || sym->st_value == 0) continue;
+                const uint64_t *pptr = (const uint64_t *)resolve_vaddr_bounded(&ctx, sym->st_value, 8);
+                if (!pptr || *pptr == 0) continue;
+                const char *pstr = (const char *)resolve_vaddr_bounded(&ctx, *pptr, 1);
+                if (!is_valid_prop_str(&ctx, pstr, 120)) continue;
+                size_t plen = strlen(pstr);
+                if (plen < 3 || !is_candidate_prop_syntax(pstr, plen) || is_aidl_or_type_descriptor(pstr)) continue;
+                const char *sname = get_sym_name(&ctx, (uint32_t)s);
+                if (!sname || !sname[0]) continue;
+                int dup = 0;
+                for (int e = 0; e < g_xso_cnt; e++) {
+                    if (!strcmp(g_xso_syms[e].sym, sname)) { dup = 1; break; }
+                }
+                if (dup) continue;
+                if (g_xso_cnt >= g_xso_cap) {
+                    g_xso_cap = g_xso_cap ? g_xso_cap * 2 : 64;
+                    g_xso_syms = realloc(g_xso_syms, (size_t)g_xso_cap * sizeof(XsoSym));
+                }
+                g_xso_syms[g_xso_cnt].sym = strdup(sname);
+                g_xso_syms[g_xso_cnt].prop = strdup(pstr);
+                g_xso_cnt++;
+            }
+        }
+        munmap((void *)data, size);
+    }
+    if (g_xso_cnt > 0) {
+        g_xso_hsize = 1;
+        while (g_xso_hsize < g_xso_cnt * 4) g_xso_hsize <<= 1;
+        g_xso_ht = malloc((size_t)g_xso_hsize * sizeof(int));
+        if (g_xso_ht) {
+            memset(g_xso_ht, -1, (size_t)g_xso_hsize * sizeof(int));
+            for (int i = 0; i < g_xso_cnt; i++) {
+                uint32_t h = fnv1a(g_xso_syms[i].sym) & (g_xso_hsize - 1);
+                while (g_xso_ht[h] != -1) h = (h + 1) & (g_xso_hsize - 1);
+                g_xso_ht[h] = i;
+            }
+        }
+    }
+}
+
+static void add_xso_got_queries(ElfContext *ctx, PropQuery **qs_p, size_t *qcap_p, int *qcnt_p, int *active_p, uint64_t *bloom_p) {
+    if (g_xso_cnt <= 0 || !g_xso_ht || !ctx->has_property_api || !ctx->syms || !ctx->dynstr) return;
+    // Standard SHT_RELA .rela.dyn
+    if (ctx->relas_dyn) {
+        for (size_t r = 0; r < ctx->count_dyn; r++) {
+            if (!is_valid_range(ctx->data, ctx->size, &ctx->relas_dyn[r], sizeof(Elf64_Rela))) break;
+            uint32_t rtype = ELF64_R_TYPE(ctx->relas_dyn[r].r_info);
+            if (rtype != 1025 && rtype != 1024) continue;
+            uint32_t sidx = ELF64_R_SYM(ctx->relas_dyn[r].r_info);
+            if (!sidx) continue;
+            const char *sname = get_sym_name(ctx, sidx);
+            int xi = lookup_xso_sym(sname);
+            if (xi < 0) continue;
+            const char *pstr = g_xso_syms[xi].prop;
+            if (g_use_regex && regexec(&g_regex, pstr, 0, NULL, 0) != 0) continue;
+            if ((size_t)(*qcnt_p) >= *qcap_p) { *qcap_p *= 2; *qs_p = realloc(*qs_p, (*qcap_p) * sizeof(PropQuery)); }
+            uint64_t gv = ctx->relas_dyn[r].r_offset;
+            (*qs_p)[*qcnt_p] = (PropQuery){pstr, gv, gv & ~0xFFFULL, gv & 0xFFFULL, 1, -1, "NOT_A_PROPERTY", 0, 0, 1};
+            *bloom_p |= (1ULL << ((gv >> 12) & 63));
+            (*qcnt_p)++; (*active_p)++;
+        }
+    }
+    // Android packed APS2 .rela.dyn (DT_ANDROID_RELA)
+    if (ctx->android_rela && ctx->android_rela_sz >= 6 && !memcmp(ctx->android_rela, "APS2", 4)) {
+        const uint8_t *p = ctx->android_rela + 4;
+        const uint8_t *end = ctx->android_rela + ctx->android_rela_sz;
+        int64_t num_relocs = read_sleb128_buf(&p, end);
+        uint64_t offset = (uint64_t)read_sleb128_buf(&p, end);
+        int64_t processed = 0;
+        while (processed < num_relocs && p < end) {
+            int64_t gsize = read_sleb128_buf(&p, end);
+            int64_t gflags = read_sleb128_buf(&p, end);
+            if (gsize <= 0) break;
+            int by_info = (gflags & 1) != 0;
+            int by_off = (gflags & 2) != 0;
+            int by_add = (gflags & 4) != 0;
+            int has_add = (gflags & 8) != 0;
+            int64_t g_off_delta = by_off ? read_sleb128_buf(&p, end) : 0;
+            uint64_t g_info = by_info ? (uint64_t)read_sleb128_buf(&p, end) : 0;
+            if (by_add && has_add) (void)read_sleb128_buf(&p, end);
+            for (int64_t g = 0; g < gsize && p <= end; g++) {
+                offset += (uint64_t)(by_off ? g_off_delta : read_sleb128_buf(&p, end));
+                uint64_t info = by_info ? g_info : (uint64_t)read_sleb128_buf(&p, end);
+                if (has_add && !by_add) (void)read_sleb128_buf(&p, end);
+                uint32_t rtype = (uint32_t)(info & 0xFFFFFFFFULL);
+                if (rtype == 1025 || rtype == 1024) {
+                    uint32_t sidx = (uint32_t)(info >> 32);
+                    if (sidx) {
+                        const char *sname = get_sym_name(ctx, sidx);
+                        int xi = lookup_xso_sym(sname);
+                        if (xi >= 0) {
+                            const char *pstr = g_xso_syms[xi].prop;
+                            if (!g_use_regex || regexec(&g_regex, pstr, 0, NULL, 0) == 0) {
+                                if ((size_t)(*qcnt_p) >= *qcap_p) { *qcap_p *= 2; *qs_p = realloc(*qs_p, (*qcap_p) * sizeof(PropQuery)); }
+                                (*qs_p)[*qcnt_p] = (PropQuery){pstr, offset, offset & ~0xFFFULL, offset & 0xFFFULL, 1, -1, "NOT_A_PROPERTY", 0, 0, 1};
+                                *bloom_p |= (1ULL << ((offset >> 12) & 63));
+                                (*qcnt_p)++; (*active_p)++;
+                            }
+                        }
+                    }
+                }
+            }
+            processed += gsize;
+        }
+    }
+}
 
 static void *mt_worker(void *arg) {
     int is_radar = (int)(intptr_t)arg;
@@ -2159,6 +2905,9 @@ static void *mt_worker(void *arg) {
                 }
                 start = (size_t)(nul - seg) + 1;
             }
+        }
+        if (!is_radar && qs) {
+            add_xso_got_queries(&ctx, &qs, &qcap, &qcnt, &active, &bloom);
         }
         if (active > 0) {
             execute_queries(&ctx, qs, qcnt, bloom, active);
@@ -3317,6 +4066,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[arg_off], ".") == 0) g_is_all = 1;
     else if (regcomp(&g_regex, argv[arg_off], rflags) == 0) g_use_regex = 1;
     g_files = &argv[arg_off + 1]; g_num_files = argc - (arg_off + 1);
+    collect_xso_exports();
     g_file_out = calloc(g_num_files, sizeof(char*));
     pthread_t th[NUM_THREADS]; int nt = g_num_files < NUM_THREADS ? g_num_files : NUM_THREADS;
     for (int t = 0; t < nt; t++) pthread_create(&th[t], NULL, mt_worker, (void*)0);

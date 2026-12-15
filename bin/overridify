@@ -234,7 +234,7 @@ ensure_elf_cache() {
     local elf_sig_f="$OVER_TMP_DIR/elf_scan.sig"
     local scan_sig=$(stat -c '%Y:%s' "$SCAN" 2>/dev/null)
     local targets_sig=$(stat -c '%Y:%s' "$MODDIR/common/database/audit_targets.sh" 2>/dev/null)
-    local mod_ver="v1.8"
+    local mod_ver="v1.8.1"
     [ -f "$MODDIR/module.prop" ] && mod_ver=$(grep -m 1 '^version=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2)
     local mods_hash=$(cat "$OVER_TMP_DIR/mods.sig" 2>/dev/null | md5sum 2>/dev/null | awk '{print $1}')
     [ -z "$mods_hash" ] && mods_hash=$(cat "$OVER_TMP_DIR/mods.sig" 2>/dev/null | tr '\n' '_')
@@ -314,7 +314,7 @@ init_cache() {
     # Уровень 3 (RAM): Всегда актуальный снимок live getprop (выполняется синхронно за ~30-40 мс)
     getprop | tr -d '[]' | $AWK_BIN -F': ' '{print $1 "=" $2}' > "$CACHE_LIVE_PROPS" 2>/dev/null
 
-    local mod_ver="v1.8"
+    local mod_ver="v1.8.1"
     [ -f "$MODDIR/module.prop" ] && mod_ver=$(grep -m 1 '^version=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2)
     local scan_sig="$(stat -c '%Y:%s' "$SCAN" "$0" 2>/dev/null | tr '\n' '_')"
     local boot_sig="${GLOBAL_BOOT_TIME}_$(getprop ro.build.fingerprint)_${mod_ver}_${scan_sig}"
@@ -1331,7 +1331,9 @@ build_audit_comb() {
             next;
         }
         if (sc_val != "NOT_FOUND_IN_BINARY" && sc_val != "NOT_A_PROPERTY") {
-            if (!seen[prop] || (res[prop] == "DYNAMIC_DEFAULT" && sc_val ~ /^DEFAULT_/)) {
+            if (!seen[prop] ||
+                (res[prop] == "DYNAMIC_SETTER" && sc_val != "DYNAMIC_SETTER") ||
+                (res[prop] == "DYNAMIC_DEFAULT" && sc_val ~ /^DEFAULT_/)) {
                 res[prop] = sc_val; file[prop] = fname; seen[prop] = 1;
             }
         } else if (sc_val == "NOT_A_PROPERTY") {
@@ -1493,18 +1495,28 @@ build_audit_comb() {
         if ((sr == "---" || sr == "NOT_A_PROPERTY") && (p in fw_file)) {
             sr = (p in dex_def && dex_def[p] != "" && dex_def[p] != "UNKNOWN") ? dex_def[p] : "NO_DEFAULT";
             fl = fw_file[p];
-        } else if (sr == "DYNAMIC_DEFAULT" && (p in dex_def) && dex_def[p] ~ /^DEFAULT_/) {
+        } else if ((sr == "DYNAMIC_DEFAULT" || sr == "DYNAMIC_SETTER") && (p in dex_def) && dex_def[p] ~ /^DEFAULT_/) {
             sr = dex_def[p];
             fl = fw_file[p];
         } else if (sr == "NOT_A_PROPERTY") {
             if (cv == "") next;
             sr = "---"; fl = "";
         }
-        if (sr == "---" && cv == "") next;
+        if (sr == "---") {
+            if (cv == "") next;
+            if (is_system_indicator(p)) {
+                sr = "SYSTEM_INDICATOR";
+                fl = (lbl_ind != "" ? lbl_ind : "Service Indicators");
+            } else if (is_rc_alive(p)) {
+                sr = "NO_DEFAULT";
+                fl = "";
+            } else {
+                next;
+            }
+        }
 
         sub(/^JAVA_FRAMEWORK \(/, "", sr); sub(/\)$/, "", sr);
         if (sr == "JAVA_FRAMEWORK") sr = "NO_DEFAULT";
-        if (sr == "---" && cv != "") { sr = "DYNAMIC_DEFAULT"; fl = ""; }
         if (p == "debug.hwui.renderer" && sr ~ /"skiavk\|skiagl"/) {
             sr = (use_vk == "1" || use_vk == "true") ? "DEFAULT_STR: \"skiavk\"" : "DEFAULT_STR: \"skiagl\"";
         }
@@ -1917,7 +1929,7 @@ scan_and_print_junk() {
         $AWK_BIN -F'|' 'NR==FNR { if ($1!="") fw[$1]=1; next } { split($0, a, "="); if (a[1] in fw) print a[1] }' "$CACHE_FRAMEWORK" "$cands_out" >> "$alive_out" 2>/dev/null
     fi
     if [ -s "$OVER_TMP_DIR/cache_elf_scan.tmp" ]; then
-        $AWK_BIN -F'|' 'NR==FNR { if ($2 != "NOT_A_PROPERTY" && $2 != "NOT_FOUND_IN_BINARY") elf[$1]=1; next } { split($0, a, "="); if (a[1] in elf) print a[1] }' "$OVER_TMP_DIR/cache_elf_scan.tmp" "$cands_out" >> "$alive_out" 2>/dev/null
+        $AWK_BIN -F'|' 'NR==FNR { if ($2 != "NOT_A_PROPERTY" && $2 != "NOT_FOUND_IN_BINARY" && $2 != "DYNAMIC_SETTER") elf[$1]=1; next } { split($0, a, "="); if (a[1] in elf) print a[1] }' "$OVER_TMP_DIR/cache_elf_scan.tmp" "$cands_out" >> "$alive_out" 2>/dev/null
     fi
     if [ -f "$OVER_TMP_DIR/cache_rc_alive.tmp" ]; then
         $AWK_BIN -F'|' 'NR==FNR {
@@ -2063,7 +2075,7 @@ scan_and_print_junk() {
             local persist_rbin="$OVER_CACHE_DIR/radar_bins.cache"
             [ ! -w "$OVER_CACHE_DIR" ] && persist_rbin=""
             local scan_sig=$(stat -c '%Y:%s' "$SCAN" 2>/dev/null)
-            local mod_ver="v1.8"
+            local mod_ver="v1.8.1"
             [ -f "$MODDIR/module.prop" ] && mod_ver=$(grep -m 1 '^version=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2)
             local mods_hash=$(cat "$OVER_TMP_DIR/mods.sig" 2>/dev/null | md5sum 2>/dev/null | awk '{print $1}')
             [ -z "$mods_hash" ] && mods_hash=$(cat "$OVER_TMP_DIR/mods.sig" 2>/dev/null | tr '\n' '_')
