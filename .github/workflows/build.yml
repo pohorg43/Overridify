@@ -111,9 +111,9 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "${ZIP_NAME}" --clobber
+            gh release upload "${TAG}" "${ZIP_NAME}" "bin/liboverridify_scan.so" --clobber
           else
-            gh release create "${TAG}" "${ZIP_NAME}" \
+            gh release create "${TAG}" "${ZIP_NAME}" "bin/liboverridify_scan.so" \
               --title "Overridify ${TAG}" \
               --notes-from-tag
           fi
