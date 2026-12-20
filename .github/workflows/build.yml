@@ -56,8 +56,9 @@ jobs:
           CC="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${API_LEVEL}-clang"
           $CC --version
 
-          $CC -O3 -Wall -s src/overridify-scan.c -lz -o bin/overridify-scan
-          $CC -O3 -Wall -s src/mali-patcher.c -o bin/mali-patcher
+          $CC -O3 -Wall -s -Wl,-z,max-page-size=16384 src/overridify-scan.c -lz -o bin/overridify-scan
+          cp bin/overridify-scan bin/liboverridify_scan.so
+          $CC -O3 -Wall -s -Wl,-z,max-page-size=16384 src/mali-patcher.c -o bin/mali-patcher
 
           chmod 0755 bin/overridify-scan bin/mali-patcher bin/overridify bin/mawk uninstall.sh
           readelf -h -d bin/overridify-scan
@@ -94,6 +95,7 @@ jobs:
           name: overridify-native-binaries-arm64
           path: |
             bin/overridify-scan
+            bin/liboverridify_scan.so
             bin/mali-patcher
 
       - name: Upload flashable module ZIP artifact

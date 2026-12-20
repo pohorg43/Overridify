@@ -12,10 +12,105 @@
 #include <pthread.h>
 #include <regex.h>
 #include <zlib.h>
+#include <stddef.h>
+#include <time.h>
 
-#define SCANNER_VERSION "v10.2-NativeDEX"
+#define SCANNER_VERSION "v10.4-NativeDEX-TSV"
 #define MAX_API_ENTRIES 256
 #define NUM_THREADS 8
+
+static int g_tsv_mode = 0;
+static int g_progress_mode = 0;
+static pthread_mutex_t g_prog_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_last_prog_ns = 0;
+
+static void emit_progress(const char *phase, int done, int total, int force) {
+    if (!g_progress_mode || total <= 0) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    pthread_mutex_lock(&g_prog_mu);
+    if (force || done >= total || (now_ns - g_last_prog_ns) >= 50000000ULL) {
+        g_last_prog_ns = now_ns;
+        fprintf(stderr, "PROG\t%s\t%d\t%d\n", phase, done, total);
+        fflush(stderr);
+    }
+    pthread_mutex_unlock(&g_prog_mu);
+}
+
+static void sanitize_tsv_field(const char *src, char *dst, size_t dst_sz) {
+    if (!dst || dst_sz == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t j = 0;
+    for (size_t i = 0; src[i] != '\0' && j + 1 < dst_sz; i++) {
+        unsigned char c = (unsigned char)src[i];
+        dst[j++] = (c == '\t' || c == '\n' || c == '\r') ? ' ' : (char)c;
+    }
+    dst[j] = '\0';
+}
+
+static void emit_tsv_parts(FILE *out, const char *kind, const char *prop, const char *verdict, const char *def_val, const char *source_path) {
+    char p_clean[256], d_clean[256], s_clean[1024];
+    sanitize_tsv_field(prop, p_clean, sizeof(p_clean));
+    sanitize_tsv_field(def_val, d_clean, sizeof(d_clean));
+    sanitize_tsv_field(source_path, s_clean, sizeof(s_clean));
+    fprintf(out, "%s\t%s\t%s\t%s\t%s\n", kind, p_clean, verdict, d_clean, s_clean);
+}
+
+static void emit_tsv_record(FILE *out, const char *kind, const char *prop, const char *raw_verdict, const char *source_path) {
+    if (!raw_verdict) {
+        emit_tsv_parts(out, kind, prop, "DYNAMIC_DEFAULT", "", source_path);
+        return;
+    }
+    if (!strcmp(raw_verdict, "DEFAULT_TRUE")) {
+        emit_tsv_parts(out, kind, prop, "DEFAULT_BOOL", "true", source_path);
+    } else if (!strcmp(raw_verdict, "DEFAULT_FALSE")) {
+        emit_tsv_parts(out, kind, prop, "DEFAULT_BOOL", "false", source_path);
+    } else if (!strncmp(raw_verdict, "DEFAULT_INT: ", 13)) {
+        emit_tsv_parts(out, kind, prop, "DEFAULT_INT", raw_verdict + 13, source_path);
+    } else if (!strncmp(raw_verdict, "DEFAULT_STR: \"", 14)) {
+        char val_buf[256];
+        size_t len = strlen(raw_verdict + 14);
+        if (len > 0 && raw_verdict[14 + len - 1] == '"') len--;
+        if (len >= sizeof(val_buf)) len = sizeof(val_buf) - 1;
+        memcpy(val_buf, raw_verdict + 14, len);
+        val_buf[len] = '\0';
+        emit_tsv_parts(out, kind, prop, "DEFAULT_STR", val_buf, source_path);
+    } else if (!strcmp(raw_verdict, "DYNAMIC_DEFAULT")) {
+        emit_tsv_parts(out, kind, prop, "DYNAMIC_DEFAULT", "", source_path);
+    } else if (!strcmp(raw_verdict, "DYNAMIC_SETTER")) {
+        emit_tsv_parts(out, kind, prop, "DYNAMIC_SETTER", "", source_path);
+    } else {
+        emit_tsv_parts(out, kind, prop, raw_verdict, "", source_path);
+    }
+}
+
+static int load_targets_file(const char *list_path, char ***out_paths, int *out_count) {
+    FILE *fp = fopen(list_path, "r");
+    if (!fp) return -1;
+    size_t cap = 256;
+    char **arr = malloc(cap * sizeof(char *));
+    if (!arr) { fclose(fp); return -1; }
+    int cnt = 0;
+    char line[2048];
+    while (fgets(line, sizeof(line), fp)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0' || *p == '#') continue;
+        if ((size_t)cnt >= cap) {
+            cap *= 2;
+            char **tmp = realloc(arr, cap * sizeof(char *));
+            if (!tmp) break;
+            arr = tmp;
+        }
+        arr[cnt++] = strdup(p);
+    }
+    fclose(fp);
+    *out_paths = arr;
+    *out_count = cnt;
+    return 0;
+}
 
 enum PropertyApiType { API_TYPE_NONE = 0, API_TYPE_BOOL, API_TYPE_INT, API_TYPE_STR, API_TYPE_GENERIC, API_TYPE_SET };
 
@@ -193,7 +288,7 @@ static inline int is_prologue_or_nop(uint32_t inst) {
 }
 
 static void init_elf_context(ElfContext *ctx, const uint8_t *data, size_t size, Elf64_Ehdr *ehdr, Elf64_Phdr *phdr) {
-    memset(ctx, 0, sizeof(*ctx));
+    memset(ctx, 0, offsetof(ElfContext, memo_addr));
     ctx->data = data; ctx->size = size; ctx->ehdr = ehdr; ctx->phdr = phdr;
 
     if (ehdr->e_shoff != 0 && ehdr->e_shnum > 0 && ehdr->e_shstrndx < ehdr->e_shnum &&
@@ -2248,6 +2343,7 @@ static void analyze_call_site(ElfContext *ctx, const uint32_t *insts, size_t cnt
 }
 static void execute_queries(ElfContext *ctx, PropQuery *queries, int num_props, uint64_t page_bloom, int active) {
     if (active <= 0 || num_props <= 0) return;
+    memset(ctx->memo_val, 0, sizeof(ctx->memo_val));
 
     uint64_t page_bits[64] = {0};
     uint64_t min_v = ~0ULL, max_v = 0;
@@ -2411,7 +2507,29 @@ static void execute_queries(ElfContext *ctx, PropQuery *queries, int num_props, 
             }
         }
 
-        for (int p = 0; p < ctx->ehdr->e_phnum && tbl_candidates > 0; p++) {
+        int *tbl_idxs = NULL;
+        int tbl_idx_cnt = 0;
+        uint64_t tbl_min_v = ~0ULL, tbl_max_v = 0;
+        if (tbl_candidates > 0) {
+            tbl_idxs = malloc((size_t)num_props * sizeof(int));
+            if (tbl_idxs) {
+                for (int m = 0; m < num_props; m++) {
+                    if (queries[m].status == 1 && (queries[m].t_vaddr != 0 || queries[m].g_vaddr != 0)) {
+                        tbl_idxs[tbl_idx_cnt++] = m;
+                        if (queries[m].t_vaddr != 0) {
+                            if (queries[m].t_vaddr < tbl_min_v) tbl_min_v = queries[m].t_vaddr;
+                            if (queries[m].t_vaddr > tbl_max_v) tbl_max_v = queries[m].t_vaddr;
+                        }
+                        if (queries[m].g_vaddr != 0) {
+                            if (queries[m].g_vaddr < tbl_min_v) tbl_min_v = queries[m].g_vaddr;
+                            if (queries[m].g_vaddr > tbl_max_v) tbl_max_v = queries[m].g_vaddr;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (int p = 0; p < ctx->ehdr->e_phnum && tbl_candidates > 0 && tbl_idx_cnt > 0; p++) {
             if (ctx->phdr[p].p_type != PT_LOAD || !(ctx->phdr[p].p_flags & PF_X) || ctx->phdr[p].p_offset >= ctx->size) continue;
             size_t fsz = ctx->phdr[p].p_filesz;
             if (ctx->phdr[p].p_offset + fsz > ctx->size) fsz = ctx->size - ctx->phdr[p].p_offset;
@@ -2433,6 +2551,8 @@ static void execute_queries(ElfContext *ctx, PropQuery *queries, int num_props, 
 
                 if (is_i_adr) {
                     accessed_base = (uint64_t)((int64_t)(seg_v + i * 4) + imm);
+                    uint64_t apg = accessed_base >> 12;
+                    if (!(tbl_bits[apg & 63] & (1ULL << ((apg >> 6) & 63)))) continue;
                     is_single_ptr = 1;
                     d_start = 0;
                 } else {
@@ -2458,9 +2578,13 @@ static void execute_queries(ElfContext *ctx, PropQuery *queries, int num_props, 
                 }
                 if (!accessed_base) continue;
 
-                int has_prop_call = -1; int prop_api_type = 0; size_t call_idx = 0;
                 uint64_t base_min = (accessed_base >= 64) ? (accessed_base - 64) : 0;
-                for (int m = 0; m < num_props; m++) {
+                uint64_t base_max = (accessed_base <= ~0ULL - 1024) ? (accessed_base + 1024) : ~0ULL;
+                if (base_max < tbl_min_v || base_min > tbl_max_v) continue;
+
+                int has_prop_call = -1; int prop_api_type = 0; size_t call_idx = 0;
+                for (int ti = 0; ti < tbl_idx_cnt; ti++) {
+                    int m = tbl_idxs[ti];
                     if (queries[m].status == 1) {
                         if (queries[m].g_vaddr != 0) {
                             if (queries[m].g_vaddr != accessed_base) continue;
@@ -2547,6 +2671,7 @@ static void execute_queries(ElfContext *ctx, PropQuery *queries, int num_props, 
                 }
             }
         }
+        free(tbl_idxs);
     }
     free(vht);
 }
@@ -2581,12 +2706,19 @@ static inline int is_valid_rust_str_slice(const uint8_t *s, size_t len) {
     return 1;
 }
 
-static uint64_t g_seen_ino[16384];
+#define INO_TABLE_SIZE 32768
+#define INO_TABLE_MASK (INO_TABLE_SIZE - 1)
+static uint64_t g_seen_ino[INO_TABLE_SIZE];
+static uint64_t g_xso_seen_ino[INO_TABLE_SIZE];
+static uint8_t *g_file_skip = NULL;
+static int g_xso_next_file = 0, g_xso_done = 0, g_elf_done = 0;
 
 typedef struct { char *sym; char *prop; } XsoSym;
+typedef struct { XsoSym *items; int cnt; int cap; } XsoBucket;
 static XsoSym *g_xso_syms = NULL;
 static int g_xso_cnt = 0, g_xso_cap = 0, g_xso_hsize = 0;
 static int *g_xso_ht = NULL;
+static XsoBucket *g_xso_buckets = NULL;
 
 static inline int64_t read_sleb128_buf(const uint8_t **p, const uint8_t *end) {
     int64_t res = 0; int shift = 0; uint8_t b = 0;
@@ -2612,26 +2744,140 @@ static int lookup_xso_sym(const char *sym) {
     return -1;
 }
 
-static void collect_xso_exports(void) {
-    if (g_num_files < 2) return;
-    for (int fi = 0; fi < g_num_files; fi++) {
+static void init_elf_symtab_only(ElfContext *ctx, const uint8_t *data, size_t size, Elf64_Ehdr *ehdr, Elf64_Phdr *phdr) {
+    ctx->data = data;
+    ctx->size = size;
+    ctx->ehdr = ehdr;
+    ctx->phdr = phdr;
+    ctx->syms = NULL;
+    ctx->sym_count = 0;
+    ctx->dynstr = NULL;
+
+    if (ehdr->e_shoff != 0 && ehdr->e_shnum > 0 && ehdr->e_shstrndx < ehdr->e_shnum &&
+        is_valid_range(data, size, data + ehdr->e_shoff, (size_t)ehdr->e_shnum * sizeof(Elf64_Shdr))) {
+        Elf64_Shdr *shdr = (Elf64_Shdr *)(data + ehdr->e_shoff);
+        if (is_valid_range(data, size, data + shdr[ehdr->e_shstrndx].sh_offset, shdr[ehdr->e_shstrndx].sh_size)) {
+            const char *shstrtab = (const char *)(data + shdr[ehdr->e_shstrndx].sh_offset);
+            size_t shstr_sz = shdr[ehdr->e_shstrndx].sh_size;
+            for (int i = 0; i < ehdr->e_shnum; i++) {
+                if (shdr[i].sh_name >= shstr_sz) continue;
+                if (shdr[i].sh_type != SHT_NOBITS && !is_valid_range(data, size, data + shdr[i].sh_offset, shdr[i].sh_size)) continue;
+                const char *name = shstrtab + shdr[i].sh_name;
+                if (!strcmp(name, ".dynsym")) {
+                    ctx->syms = (const Elf64_Sym *)(data + shdr[i].sh_offset);
+                    ctx->sym_count = shdr[i].sh_size / sizeof(Elf64_Sym);
+                } else if (!strcmp(name, ".dynstr")) {
+                    ctx->dynstr = (const char *)(data + shdr[i].sh_offset);
+                }
+            }
+        }
+    }
+
+    if (!ctx->syms || !ctx->dynstr) {
+        for (int p = 0; p < ehdr->e_phnum; p++) {
+            if (phdr[p].p_type != PT_DYNAMIC || !is_valid_range(data, size, data + phdr[p].p_offset, phdr[p].p_filesz)) continue;
+            const Elf64_Dyn *dyn = (const Elf64_Dyn *)(data + phdr[p].p_offset);
+            size_t dyn_count = phdr[p].p_filesz / sizeof(Elf64_Dyn);
+            uint64_t sym_v = 0, str_v = 0, hash_v = 0, ghash_v = 0;
+            for (size_t d = 0; d < dyn_count; d++) {
+                if (dyn[d].d_tag == DT_SYMTAB) sym_v = dyn[d].d_un.d_ptr;
+                else if (dyn[d].d_tag == DT_STRTAB) str_v = dyn[d].d_un.d_ptr;
+                else if (dyn[d].d_tag == DT_HASH) hash_v = dyn[d].d_un.d_ptr;
+                else if (dyn[d].d_tag == DT_GNU_HASH) ghash_v = dyn[d].d_un.d_ptr;
+            }
+            if (!ctx->syms && sym_v) ctx->syms = (const Elf64_Sym *)resolve_vaddr_bounded(ctx, sym_v, sizeof(Elf64_Sym));
+            if (!ctx->dynstr && str_v) ctx->dynstr = (const char *)resolve_vaddr_bounded(ctx, str_v, 1);
+            if (ctx->sym_count == 0) {
+                if (hash_v) {
+                    const uint32_t *h = (const uint32_t *)resolve_vaddr_bounded(ctx, hash_v, 8);
+                    if (h) ctx->sym_count = h[1];
+                } else if (ghash_v) {
+                    const uint32_t *gh = (const uint32_t *)resolve_vaddr_bounded(ctx, ghash_v, 16);
+                    if (gh) {
+                        uint32_t nbuckets = gh[0], symoffset = gh[1], bloom_sz = gh[2];
+                        if (bloom_sz < 65536 && nbuckets < 1048576) {
+                            const uint32_t *buckets = (const uint32_t *)((const Elf64_Addr *)(gh + 4) + bloom_sz);
+                            if (is_valid_range(data, size, buckets, (size_t)nbuckets * 4)) {
+                                uint32_t max_sym = 0;
+                                for (uint32_t b = 0; b < nbuckets; b++) if (buckets[b] > max_sym) max_sym = buckets[b];
+                                if (max_sym >= symoffset) {
+                                    const uint32_t *chains = buckets + nbuckets;
+                                    uint32_t idx = max_sym;
+                                    while (is_valid_range(data, size, &chains[idx - symoffset], 4)) {
+                                        uint32_t cval = chains[idx++ - symoffset];
+                                        if (cval & 1) break;
+                                    }
+                                    ctx->sym_count = idx;
+                                } else if (symoffset > 0) ctx->sym_count = symoffset;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void *collect_xso_worker(void *arg) {
+    (void)arg;
+    while (1) {
+        int fi = __sync_fetch_and_add(&g_xso_next_file, 1);
+        if (fi >= g_num_files) break;
         int fd = open(g_files[fi], O_RDONLY);
-        if (fd < 0) continue;
+        if (fd < 0) {
+            g_file_skip[fi] = 1;
+            int done = __sync_add_and_fetch(&g_xso_done, 1);
+            emit_progress("XSO", done, g_num_files, 0);
+            continue;
+        }
         struct stat st;
-        if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(Elf64_Ehdr)) { close(fd); continue; }
+        if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(Elf64_Ehdr)) {
+            close(fd);
+            g_file_skip[fi] = 1;
+            int done = __sync_add_and_fetch(&g_xso_done, 1);
+            emit_progress("XSO", done, g_num_files, 0);
+            continue;
+        }
+        uint64_t ino_key = ((uint64_t)st.st_dev << 32) ^ (uint64_t)st.st_ino;
+        if (ino_key) {
+            uint32_t ih = (uint32_t)(ino_key ^ (ino_key >> 17)) & INO_TABLE_MASK;
+            int dup = 0;
+            for (int probe = 0; probe < INO_TABLE_SIZE; probe++) {
+                uint64_t cur_ino = g_xso_seen_ino[ih];
+                if (cur_ino == ino_key) { dup = 1; break; }
+                if (cur_ino == 0 && __sync_bool_compare_and_swap(&g_xso_seen_ino[ih], 0, ino_key)) break;
+                if (g_xso_seen_ino[ih] == ino_key) { dup = 1; break; }
+                ih = (ih + 1) & INO_TABLE_MASK;
+            }
+            if (dup) {
+                close(fd);
+                int done = __sync_add_and_fetch(&g_xso_done, 1);
+                emit_progress("XSO", done, g_num_files, 0);
+                continue;
+            }
+        }
         size_t size = (size_t)st.st_size;
         const uint8_t *data = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
         close(fd);
-        if (data == MAP_FAILED) continue;
+        if (data == MAP_FAILED) {
+            int done = __sync_add_and_fetch(&g_xso_done, 1);
+            emit_progress("XSO", done, g_num_files, 0);
+            continue;
+        }
         Elf64_Ehdr *ehdr = (Elf64_Ehdr *)data;
         if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) || ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
             !is_valid_range(data, size, data + ehdr->e_phoff, (size_t)ehdr->e_phnum * sizeof(Elf64_Phdr))) {
-            munmap((void *)data, size); continue;
+            g_file_skip[fi] = 1;
+            munmap((void *)data, size);
+            int done = __sync_add_and_fetch(&g_xso_done, 1);
+            emit_progress("XSO", done, g_num_files, 0);
+            continue;
         }
         Elf64_Phdr *phdr = (Elf64_Phdr *)(data + ehdr->e_phoff);
         ElfContext ctx;
-        init_elf_context(&ctx, data, size, ehdr, phdr);
+        init_elf_symtab_only(&ctx, data, size, ehdr, phdr);
         if (ctx.syms && ctx.dynstr && ctx.sym_count > 0) {
+            XsoBucket *b = &g_xso_buckets[fi];
             for (size_t s = 0; s < ctx.sym_count; s++) {
                 if (!is_valid_range(data, size, &ctx.syms[s], sizeof(Elf64_Sym))) break;
                 const Elf64_Sym *sym = &ctx.syms[s];
@@ -2645,22 +2891,68 @@ static void collect_xso_exports(void) {
                 if (plen < 3 || !is_candidate_prop_syntax(pstr, plen) || is_aidl_or_type_descriptor(pstr)) continue;
                 const char *sname = get_sym_name(&ctx, (uint32_t)s);
                 if (!sname || !sname[0]) continue;
-                int dup = 0;
-                for (int e = 0; e < g_xso_cnt; e++) {
-                    if (!strcmp(g_xso_syms[e].sym, sname)) { dup = 1; break; }
+                if (b->cnt >= b->cap) {
+                    b->cap = b->cap ? b->cap * 2 : 16;
+                    b->items = realloc(b->items, (size_t)b->cap * sizeof(XsoSym));
                 }
-                if (dup) continue;
-                if (g_xso_cnt >= g_xso_cap) {
-                    g_xso_cap = g_xso_cap ? g_xso_cap * 2 : 64;
-                    g_xso_syms = realloc(g_xso_syms, (size_t)g_xso_cap * sizeof(XsoSym));
+                if (b->items) {
+                    b->items[b->cnt].sym = strdup(sname);
+                    b->items[b->cnt].prop = strdup(pstr);
+                    b->cnt++;
                 }
-                g_xso_syms[g_xso_cnt].sym = strdup(sname);
-                g_xso_syms[g_xso_cnt].prop = strdup(pstr);
-                g_xso_cnt++;
             }
         }
         munmap((void *)data, size);
+        int done = __sync_add_and_fetch(&g_xso_done, 1);
+        emit_progress("XSO", done, g_num_files, 0);
     }
+    return NULL;
+}
+
+static void collect_xso_exports(void) {
+    if (g_num_files < 2) return;
+    g_file_skip = calloc((size_t)g_num_files, 1);
+    g_xso_buckets = calloc((size_t)g_num_files, sizeof(XsoBucket));
+    if (!g_file_skip || !g_xso_buckets) {
+        free(g_file_skip); g_file_skip = NULL;
+        free(g_xso_buckets); g_xso_buckets = NULL;
+        return;
+    }
+    g_xso_next_file = 0;
+    g_xso_done = 0;
+    memset(g_xso_seen_ino, 0, sizeof(g_xso_seen_ino));
+    emit_progress("XSO", 0, g_num_files, 1);
+    pthread_t th[NUM_THREADS];
+    int nt = g_num_files < NUM_THREADS ? g_num_files : NUM_THREADS;
+    for (int t = 0; t < nt; t++) pthread_create(&th[t], NULL, collect_xso_worker, NULL);
+    for (int t = 0; t < nt; t++) pthread_join(th[t], NULL);
+    emit_progress("XSO", g_num_files, g_num_files, 1);
+
+    for (int fi = 0; fi < g_num_files; fi++) {
+        XsoBucket *b = &g_xso_buckets[fi];
+        for (int bi = 0; bi < b->cnt; bi++) {
+            const char *sname = b->items[bi].sym;
+            int dup = 0;
+            for (int e = 0; e < g_xso_cnt; e++) {
+                if (!strcmp(g_xso_syms[e].sym, sname)) { dup = 1; break; }
+            }
+            if (dup) {
+                free(b->items[bi].sym);
+                free(b->items[bi].prop);
+                continue;
+            }
+            if (g_xso_cnt >= g_xso_cap) {
+                g_xso_cap = g_xso_cap ? g_xso_cap * 2 : 64;
+                g_xso_syms = realloc(g_xso_syms, (size_t)g_xso_cap * sizeof(XsoSym));
+            }
+            g_xso_syms[g_xso_cnt].sym = b->items[bi].sym;
+            g_xso_syms[g_xso_cnt].prop = b->items[bi].prop;
+            g_xso_cnt++;
+        }
+        free(b->items);
+    }
+    free(g_xso_buckets);
+    g_xso_buckets = NULL;
     if (g_xso_cnt > 0) {
         g_xso_hsize = 1;
         while (g_xso_hsize < g_xso_cnt * 4) g_xso_hsize <<= 1;
@@ -2748,27 +3040,47 @@ static void *mt_worker(void *arg) {
     while (1) {
         int idx = __sync_fetch_and_add(&g_next_file, 1);
         if (idx >= g_num_files) break;
+        if (!is_radar && g_file_skip && g_file_skip[idx]) {
+            int done = __sync_add_and_fetch(&g_elf_done, 1);
+            emit_progress("ELF", done, g_num_files, 0);
+            continue;
+        }
         const char *path = g_files[idx];
-        int fd = open(path, O_RDONLY); if (fd < 0) continue;
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) {
+            if (!is_radar) emit_progress("ELF", __sync_add_and_fetch(&g_elf_done, 1), g_num_files, 0);
+            continue;
+        }
         struct stat st;
-        if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(Elf64_Ehdr)) { close(fd); continue; }
+        if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(Elf64_Ehdr)) {
+            close(fd);
+            if (!is_radar) emit_progress("ELF", __sync_add_and_fetch(&g_elf_done, 1), g_num_files, 0);
+            continue;
+        }
         uint64_t ino_key = ((uint64_t)st.st_dev << 32) ^ (uint64_t)st.st_ino;
         if (ino_key) {
-            uint32_t ih = (uint32_t)(ino_key ^ (ino_key >> 17)) & 16383;
+            uint32_t ih = (uint32_t)(ino_key ^ (ino_key >> 17)) & INO_TABLE_MASK;
             int dup = 0;
-            for (int probe = 0; probe < 16384; probe++) {
+            for (int probe = 0; probe < INO_TABLE_SIZE; probe++) {
                 uint64_t cur_ino = g_seen_ino[ih];
                 if (cur_ino == ino_key) { dup = 1; break; }
                 if (cur_ino == 0 && __sync_bool_compare_and_swap(&g_seen_ino[ih], 0, ino_key)) break;
                 if (g_seen_ino[ih] == ino_key) { dup = 1; break; }
-                ih = (ih + 1) & 16383;
+                ih = (ih + 1) & INO_TABLE_MASK;
             }
-            if (dup) { close(fd); continue; }
+            if (dup) {
+                close(fd);
+                if (!is_radar) emit_progress("ELF", __sync_add_and_fetch(&g_elf_done, 1), g_num_files, 0);
+                continue;
+            }
         }
         size_t size = (size_t)st.st_size;
         const uint8_t *data = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
         close(fd);
-        if (data == MAP_FAILED) continue;
+        if (data == MAP_FAILED) {
+            if (!is_radar) emit_progress("ELF", __sync_add_and_fetch(&g_elf_done, 1), g_num_files, 0);
+            continue;
+        }
         Elf64_Ehdr *ehdr = (Elf64_Ehdr *)data;
         if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) || ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
             !is_valid_range(data, size, data + ehdr->e_phoff, (size_t)ehdr->e_phnum * sizeof(Elf64_Phdr))) {
@@ -2795,13 +3107,17 @@ static void *mt_worker(void *arg) {
                     i++;
                 }
             }
-            munmap((void*)data, size); continue;
+            munmap((void*)data, size);
+            if (!is_radar) emit_progress("ELF", __sync_add_and_fetch(&g_elf_done, 1), g_num_files, 0);
+            continue;
         }
         Elf64_Phdr *phdr = (Elf64_Phdr *)(data + ehdr->e_phoff);
         ElfContext ctx;
         init_elf_context(&ctx, data, size, ehdr, phdr);
         if (!is_radar && !ctx.has_property_api && !ctx.dlsym_got && !ctx.guard_got_cnt && ctx.sym_count > 0) {
-            munmap((void*)data, size); continue;
+            munmap((void*)data, size);
+            emit_progress("ELF", __sync_add_and_fetch(&g_elf_done, 1), g_num_files, 0);
+            continue;
         }
         int has_ro_seg = 0;
         for (int p = 0; p < ehdr->e_phnum; p++) {
@@ -2923,7 +3239,8 @@ static void *mt_worker(void *arg) {
                 if (mem) {
                     for (int m = 0; m < qcnt; m++) {
                         if ((g_is_all || g_is_search) && (qs[m].status != 2 || !strcmp(qs[m].res, "NOT_A_PROPERTY"))) continue;
-                        fprintf(mem, "%s|%s|%s\n", qs[m].name, qs[m].res, bn);
+                        if (g_tsv_mode) emit_tsv_record(mem, "ELF", qs[m].name, qs[m].res, path);
+                        else fprintf(mem, "%s|%s|%s\n", qs[m].name, qs[m].res, bn);
                     }
                     fclose(mem);
                     g_file_out[idx] = buf;
@@ -2931,6 +3248,7 @@ static void *mt_worker(void *arg) {
             }
         }
         free(qs); munmap((void*)data, size);
+        if (!is_radar) emit_progress("ELF", __sync_add_and_fetch(&g_elf_done, 1), g_num_files, 0);
     }
     return NULL;
 }
@@ -2965,7 +3283,7 @@ typedef struct {
 } DexTask;
 
 static DexTask *g_dex_tasks = NULL;
-static int g_dex_task_cnt = 0, g_next_dex_task = 0;
+static int g_dex_task_cnt = 0, g_next_dex_task = 0, g_dex_done = 0;
 
 static inline uint32_t read_uleb128(const uint8_t **p, const uint8_t *end) {
     const uint8_t *ptr = *p;
@@ -3160,9 +3478,10 @@ static inline int is_lowercase_flag_token(const char *s, size_t len) {
 }
 
 static void emit_dex_dc_token(FILE *out, const char *s, size_t slen, const char *jar_name) {
+    if (g_tsv_mode) return;
     if (!s || slen < 10 || !is_dex_token_str(s, slen)) return;
     if (!strchr(s, '_') && !strchr(s, '-') && !strchr(s, '/')) return;
-    fprintf(out, "__DEX_TOKEN__:%s=DYNAMIC_DEFAULT|%s\n", s, jar_name);
+    if (!g_tsv_mode) fprintf(out, "__DEX_TOKEN__:%s=DYNAMIC_DEFAULT|%s\n", s, jar_name);
     const char *slash = strrchr(s, '/');
     if (slash && strlen(slash + 1) >= 10 && (strchr(slash + 1, '_') || strchr(slash + 1, '-'))) {
         fprintf(out, "__DEX_TOKEN__:%s=DYNAMIC_DEFAULT|%s\n", slash + 1, jar_name);
@@ -3203,7 +3522,7 @@ static void parse_dex_buffer(const uint8_t *dex, size_t dex_sz, const char *jar_
             const char *s = dex_get_str(dex, dex_sz, str_ids, str_cnt, i, &slen);
             if (!s || slen < 6 || slen > 91) continue;
             if (is_dex_prop_cand(s, slen)) {
-                fprintf(out, "__DEX_TOKEN__:%s=DYNAMIC_DEFAULT|%s\n", s, jar_name);
+                if (!g_tsv_mode) fprintf(out, "__DEX_TOKEN__:%s=DYNAMIC_DEFAULT|%s\n", s, jar_name);
             } else if (is_lowercase_flag_token(s, slen)) {
                 emit_dex_dc_token(out, s, slen, jar_name);
             }
@@ -3507,7 +3826,7 @@ static void parse_dex_buffer(const uint8_t *dex, size_t dex_sz, const char *jar_
                     const char *fs = field_prop[sf_idx];
                     size_t flen = strlen(fs);
                     if (is_dex_prop_cand(fs, flen)) {
-                        fprintf(out, "__DEX_TOKEN__:%s=DYNAMIC_DEFAULT|%s\n", fs, jar_name);
+                        if (!g_tsv_mode) fprintf(out, "__DEX_TOKEN__:%s=DYNAMIC_DEFAULT|%s\n", fs, jar_name);
                     } else if (cls_calls_dc) {
                         emit_dex_dc_token(out, fs, flen, jar_name);
                     }
@@ -3621,7 +3940,7 @@ static void parse_dex_buffer(const uint8_t *dex, size_t dex_sz, const char *jar_
                         is_cand[r] = is_dex_prop_cand(s, slen) ? 1 : 0;
                         if (!method_calls_setter) {
                             if (is_cand[r]) {
-                                fprintf(out, "__DEX_TOKEN__:%s=DYNAMIC_DEFAULT|%s\n", s, jar_name);
+                                if (!g_tsv_mode) fprintf(out, "__DEX_TOKEN__:%s=DYNAMIC_DEFAULT|%s\n", s, jar_name);
                             } else if (method_calls_dc) {
                                 emit_dex_dc_token(out, s, slen, jar_name);
                             }
@@ -3643,7 +3962,7 @@ static void parse_dex_buffer(const uint8_t *dex, size_t dex_sz, const char *jar_
                         is_cand[r] = is_dex_prop_cand(fs, flen) ? 1 : 0;
                         if (!method_calls_setter) {
                             if (is_cand[r]) {
-                                fprintf(out, "__DEX_TOKEN__:%s=DYNAMIC_DEFAULT|%s\n", fs, jar_name);
+                                if (!g_tsv_mode) fprintf(out, "__DEX_TOKEN__:%s=DYNAMIC_DEFAULT|%s\n", fs, jar_name);
                             } else if (method_calls_dc) {
                                 emit_dex_dc_token(out, fs, flen, jar_name);
                             }
@@ -3699,15 +4018,19 @@ static void parse_dex_buffer(const uint8_t *dex, size_t dex_sz, const char *jar_
                                     snprintf(dc_pname, sizeof(dc_pname), "persist.device_config.%s.%s", ns, fl);
                                     if (atype == DEX_API_DC_BOOL) {
                                         int is_t = (n_args > ns_pos + 2 && has_int[args[ns_pos + 2]] && val_int[args[ns_pos + 2]] == 1);
-                                        fprintf(out, "%s=%s|%s\n", dc_pname, is_t ? "DEFAULT_TRUE" : "DEFAULT_FALSE", jar_name);
+                                        if (g_tsv_mode) emit_tsv_parts(out, "DEX", dc_pname, "DEFAULT_BOOL", is_t ? "true" : "false", jar_name);
+                                        else fprintf(out, "%s=%s|%s\n", dc_pname, is_t ? "DEFAULT_TRUE" : "DEFAULT_FALSE", jar_name);
                                     } else if (atype == DEX_API_DC_INT || atype == DEX_API_DC_LONG) {
                                         long long dv = (n_args > ns_pos + 2 && has_int[args[ns_pos + 2]]) ? (long long)val_int[args[ns_pos + 2]] : 0;
-                                        fprintf(out, "%s=DEFAULT_INT: %lld|%s\n", dc_pname, dv, jar_name);
+                                        if (g_tsv_mode) { char ib[32]; snprintf(ib, sizeof(ib), "%lld", dv); emit_tsv_parts(out, "DEX", dc_pname, "DEFAULT_INT", ib, jar_name); }
+                                        else fprintf(out, "%s=DEFAULT_INT: %lld|%s\n", dc_pname, dv, jar_name);
                                     } else {
                                         if (n_args > ns_pos + 2 && has_str[args[ns_pos + 2]] && val_str[args[ns_pos + 2]]) {
-                                            fprintf(out, "%s=DEFAULT_STR: \"%s\"|%s\n", dc_pname, val_str[args[ns_pos + 2]], jar_name);
+                                            if (g_tsv_mode) emit_tsv_parts(out, "DEX", dc_pname, "DEFAULT_STR", val_str[args[ns_pos + 2]], jar_name);
+                                            else fprintf(out, "%s=DEFAULT_STR: \"%s\"|%s\n", dc_pname, val_str[args[ns_pos + 2]], jar_name);
                                         } else {
-                                            fprintf(out, "%s=DYNAMIC_DEFAULT|%s\n", dc_pname, jar_name);
+                                            if (g_tsv_mode) emit_tsv_parts(out, "DEX", dc_pname, "DYNAMIC_DEFAULT", "", jar_name);
+                                            else fprintf(out, "%s=DYNAMIC_DEFAULT|%s\n", dc_pname, jar_name);
                                         }
                                     }
                                     emit_dex_dc_token(out, fl, strlen(fl), jar_name);
@@ -3727,15 +4050,19 @@ static void parse_dex_buffer(const uint8_t *dex, size_t dex_sz, const char *jar_
                                                     snprintf(dc_pname, sizeof(dc_pname), "persist.device_config.%s.%s", last_dc_ns, fl);
                                                     if (atype == DEX_API_DC_BOOL) {
                                                         int is_t = (n_args > a + 1 && has_int[args[a + 1]] && val_int[args[a + 1]] == 1);
-                                                        fprintf(out, "%s=%s|%s\n", dc_pname, is_t ? "DEFAULT_TRUE" : "DEFAULT_FALSE", jar_name);
+                                                        if (g_tsv_mode) emit_tsv_parts(out, "DEX", dc_pname, "DEFAULT_BOOL", is_t ? "true" : "false", jar_name);
+                                                        else fprintf(out, "%s=%s|%s\n", dc_pname, is_t ? "DEFAULT_TRUE" : "DEFAULT_FALSE", jar_name);
                                                     } else if (atype == DEX_API_DC_INT || atype == DEX_API_DC_LONG) {
                                                         long long dv = (n_args > a + 1 && has_int[args[a + 1]]) ? (long long)val_int[args[a + 1]] : 0;
-                                                        fprintf(out, "%s=DEFAULT_INT: %lld|%s\n", dc_pname, dv, jar_name);
+                                                        if (g_tsv_mode) { char ib[32]; snprintf(ib, sizeof(ib), "%lld", dv); emit_tsv_parts(out, "DEX", dc_pname, "DEFAULT_INT", ib, jar_name); }
+                                                        else fprintf(out, "%s=DEFAULT_INT: %lld|%s\n", dc_pname, dv, jar_name);
                                                     } else {
                                                         if (n_args > a + 1 && has_str[args[a + 1]] && val_str[args[a + 1]]) {
-                                                            fprintf(out, "%s=DEFAULT_STR: \"%s\"|%s\n", dc_pname, val_str[args[a + 1]], jar_name);
+                                                            if (g_tsv_mode) emit_tsv_parts(out, "DEX", dc_pname, "DEFAULT_STR", val_str[args[a + 1]], jar_name);
+                                                            else fprintf(out, "%s=DEFAULT_STR: \"%s\"|%s\n", dc_pname, val_str[args[a + 1]], jar_name);
                                                         } else {
-                                                            fprintf(out, "%s=DYNAMIC_DEFAULT|%s\n", dc_pname, jar_name);
+                                                            if (g_tsv_mode) emit_tsv_parts(out, "DEX", dc_pname, "DYNAMIC_DEFAULT", "", jar_name);
+                                                            else fprintf(out, "%s=DYNAMIC_DEFAULT|%s\n", dc_pname, jar_name);
                                                         }
                                                     }
                                                 }
@@ -3758,29 +4085,49 @@ static void parse_dex_buffer(const uint8_t *dex, size_t dex_sz, const char *jar_
                                     const char *pname = val_str[kreg];
                                     int d_pos = k_pos + 1;
                                     if (atype == DEX_API_SET) {
-                                        fprintf(out, "%s=DYNAMIC_SETTER|%s\n", pname, jar_name);
+                                        if (g_tsv_mode) emit_tsv_parts(out, "DEX", pname, "DYNAMIC_SETTER", "", jar_name);
+                                        else fprintf(out, "%s=DYNAMIC_SETTER|%s\n", pname, jar_name);
                                     } else if (atype == DEX_API_BOOL) {
                                         int is_t = (n_args > d_pos && has_int[args[d_pos]] && val_int[args[d_pos]] == 1);
-                                        fprintf(out, "%s=%s|%s\n", pname, is_t ? "DEFAULT_TRUE" : "DEFAULT_FALSE", jar_name);
+                                        if (g_tsv_mode) emit_tsv_parts(out, "DEX", pname, "DEFAULT_BOOL", is_t ? "true" : "false", jar_name);
+                                        else fprintf(out, "%s=%s|%s\n", pname, is_t ? "DEFAULT_TRUE" : "DEFAULT_FALSE", jar_name);
                                     } else if (atype == DEX_API_INT || atype == DEX_API_LONG) {
                                         long long dv = (n_args > d_pos && has_int[args[d_pos]]) ? (long long)val_int[args[d_pos]] : 0;
-                                        fprintf(out, "%s=DEFAULT_INT: %lld|%s\n", pname, dv, jar_name);
+                                        if (g_tsv_mode) { char ib[32]; snprintf(ib, sizeof(ib), "%lld", dv); emit_tsv_parts(out, "DEX", pname, "DEFAULT_INT", ib, jar_name); }
+                                        else fprintf(out, "%s=DEFAULT_INT: %lld|%s\n", pname, dv, jar_name);
                                     } else if (atype == DEX_API_PERF) {
                                         int perf_d = (n_args >= 3) ? 2 : 1;
                                         if (n_args > perf_d && has_str[args[perf_d]] && val_str[args[perf_d]]) {
                                             const char *ds = val_str[args[perf_d]];
-                                            if (!strcmp(ds, "false")) fprintf(out, "%s=DEFAULT_FALSE|%s\n", pname, jar_name);
-                                            else if (!strcmp(ds, "true")) fprintf(out, "%s=DEFAULT_TRUE|%s\n", pname, jar_name);
-                                            else fprintf(out, "%s=DEFAULT_STR: \"%s\"|%s\n", pname, ds, jar_name);
-                                        } else fprintf(out, "%s=DYNAMIC_DEFAULT|%s\n", pname, jar_name);
+                                            if (!strcmp(ds, "false")) {
+                                                if (g_tsv_mode) emit_tsv_parts(out, "DEX", pname, "DEFAULT_BOOL", "false", jar_name);
+                                                else fprintf(out, "%s=DEFAULT_FALSE|%s\n", pname, jar_name);
+                                            } else if (!strcmp(ds, "true")) {
+                                                if (g_tsv_mode) emit_tsv_parts(out, "DEX", pname, "DEFAULT_BOOL", "true", jar_name);
+                                                else fprintf(out, "%s=DEFAULT_TRUE|%s\n", pname, jar_name);
+                                            } else {
+                                                if (g_tsv_mode) emit_tsv_parts(out, "DEX", pname, "DEFAULT_STR", ds, jar_name);
+                                                else fprintf(out, "%s=DEFAULT_STR: \"%s\"|%s\n", pname, ds, jar_name);
+                                            }
+                                        } else {
+                                            if (g_tsv_mode) emit_tsv_parts(out, "DEX", pname, "DYNAMIC_DEFAULT", "", jar_name);
+                                            else fprintf(out, "%s=DYNAMIC_DEFAULT|%s\n", pname, jar_name);
+                                        }
                                     } else if (atype == DEX_API_STR2 && n_args > d_pos) {
                                         uint8_t dreg = args[d_pos];
-                                        if (has_str[dreg] && val_str[dreg]) fprintf(out, "%s=DEFAULT_STR: \"%s\"|%s\n", pname, val_str[dreg], jar_name);
-                                        else fprintf(out, "%s=DYNAMIC_DEFAULT|%s\n", pname, jar_name);
+                                        if (has_str[dreg] && val_str[dreg]) {
+                                            if (g_tsv_mode) emit_tsv_parts(out, "DEX", pname, "DEFAULT_STR", val_str[dreg], jar_name);
+                                            else fprintf(out, "%s=DEFAULT_STR: \"%s\"|%s\n", pname, val_str[dreg], jar_name);
+                                        } else {
+                                            if (g_tsv_mode) emit_tsv_parts(out, "DEX", pname, "DYNAMIC_DEFAULT", "", jar_name);
+                                            else fprintf(out, "%s=DYNAMIC_DEFAULT|%s\n", pname, jar_name);
+                                        }
                                     } else if (atype == DEX_API_STR1) {
-                                        fprintf(out, "%s=DEFAULT_STR: \"\"|%s\n", pname, jar_name);
+                                        if (g_tsv_mode) emit_tsv_parts(out, "DEX", pname, "DEFAULT_STR", "", jar_name);
+                                        else fprintf(out, "%s=DEFAULT_STR: \"\"|%s\n", pname, jar_name);
                                     } else {
-                                        fprintf(out, "%s=DYNAMIC_DEFAULT|%s\n", pname, jar_name);
+                                        if (g_tsv_mode) emit_tsv_parts(out, "DEX", pname, "DYNAMIC_DEFAULT", "", jar_name);
+                                        else fprintf(out, "%s=DYNAMIC_DEFAULT|%s\n", pname, jar_name);
                                     }
                                 }
                             }
@@ -3834,6 +4181,7 @@ static void *dex_worker(void *arg) {
             munmap((void *)t->zip_data, t->zip_size);
             free(t->map_ref);
         }
+        emit_progress("DEX", __sync_add_and_fetch(&g_dex_done, 1), g_dex_task_cnt, 0);
     }
     return NULL;
 }
@@ -3875,31 +4223,61 @@ static int queue_vdex_sections(const uint8_t *vdata, size_t vsz, const char *jna
 }
 
 int main(int argc, char **argv) {
-    if (argc == 2 && (!strcmp(argv[1], "-v") || !strcmp(argv[1], "--version"))) {
+    char **file_targets = NULL;
+    int file_targets_cnt = 0;
+    int arg_i = 1;
+    while (arg_i < argc) {
+        if (!strcmp(argv[arg_i], "--tsv")) {
+            g_tsv_mode = 1;
+            arg_i++;
+        } else if (!strcmp(argv[arg_i], "--progress")) {
+            g_progress_mode = 1;
+            arg_i++;
+        } else if (!strcmp(argv[arg_i], "--targets-file") && arg_i + 1 < argc) {
+            if (load_targets_file(argv[arg_i + 1], &file_targets, &file_targets_cnt) != 0) {
+                fprintf(stderr, "Failed to open targets file: %s\n", argv[arg_i + 1]);
+                return 2;
+            }
+            arg_i += 2;
+        } else {
+            break;
+        }
+    }
+    int rem_argc = argc - arg_i;
+    char **rem_argv = argv + arg_i;
+    if (rem_argc == 1 && (!strcmp(rem_argv[0], "-v") || !strcmp(rem_argv[0], "--version"))) {
         printf("overridify-scan %s\n", SCANNER_VERSION); return 0;
     }
-    if (argc >= 3 && !strcmp(argv[1], "--dex")) {
+    if (rem_argc >= 1 && !strcmp(rem_argv[0], "--dex")) {
+        int total_dex = file_targets_cnt + (rem_argc - 1);
+        if (total_dex <= 0) return 0;
+        char **all_dex = malloc((size_t)total_dex * sizeof(char *));
+        int di = 0;
+        for (int i = 0; i < file_targets_cnt; i++) all_dex[di++] = file_targets[i];
+        for (int i = 1; i < rem_argc; i++) all_dex[di++] = rem_argv[i];
         memset(g_seen_ino, 0, sizeof(g_seen_ino));
         size_t tcap = 128;
         g_dex_tasks = calloc(tcap, sizeof(DexTask));
-        for (int a = 2; a < argc; a++) {
-            const char *path = argv[a];
+        for (int a = 0; a < total_dex; a++) {
+            const char *path = all_dex[a];
             int fd = open(path, O_RDONLY); if (fd < 0) continue;
             struct stat st;
             if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size < 22) { close(fd); continue; }
             uint64_t ino_key = ((uint64_t)st.st_dev << 32) ^ (uint64_t)st.st_ino;
             if (ino_key) {
-                uint32_t ih = (uint32_t)(ino_key ^ (ino_key >> 17)) & 16383;
+                uint32_t ih = (uint32_t)(ino_key ^ (ino_key >> 17)) & INO_TABLE_MASK;
                 int dup = 0;
-                for (int probe = 0; probe < 16384; probe++) {
+                for (int probe = 0; probe < INO_TABLE_SIZE; probe++) {
                     if (g_seen_ino[ih] == ino_key) { dup = 1; break; }
                     if (g_seen_ino[ih] == 0) { g_seen_ino[ih] = ino_key; break; }
-                    ih = (ih + 1) & 16383;
+                    ih = (ih + 1) & INO_TABLE_MASK;
                 }
                 if (dup) { close(fd); continue; }
             }
             const char *jname = strrchr(path, '/'); jname = jname ? jname + 1 : path;
-            if (!strcmp(jname, "base.apk") && jname > path) {
+            if (g_tsv_mode) {
+                jname = path;
+            } else if (!strcmp(jname, "base.apk") && jname > path) {
                 const char *s2 = jname - 1;
                 while (s2 > path && *(s2 - 1) != '/') s2--;
                 size_t dlen = (size_t)(jname - 1 - s2);
@@ -4013,17 +4391,21 @@ int main(int argc, char **argv) {
             }
         }
         if (g_dex_task_cnt > 0) {
+            g_dex_done = 0;
+            emit_progress("DEX", 0, g_dex_task_cnt, 1);
             pthread_t th[NUM_THREADS]; int nt = g_dex_task_cnt < NUM_THREADS ? g_dex_task_cnt : NUM_THREADS;
             for (int t = 0; t < nt; t++) pthread_create(&th[t], NULL, dex_worker, NULL);
             for (int t = 0; t < nt; t++) pthread_join(th[t], NULL);
+            emit_progress("DEX", g_dex_task_cnt, g_dex_task_cnt, 1);
             for (int i = 0; i < g_dex_task_cnt; i++) {
                 if (g_dex_tasks[i].out_buf) { fputs(g_dex_tasks[i].out_buf, stdout); free(g_dex_tasks[i].out_buf); }
             }
         }
+        free(all_dex);
         return 0;
     }
-    if (argc >= 4 && !strcmp(argv[1], "-f")) {
-        FILE *fp = fopen(argv[2], "r"); if (!fp) return 1;
+    if (rem_argc >= 2 && !strcmp(rem_argv[0], "-f")) {
+        FILE *fp = fopen(rem_argv[1], "r"); if (!fp) return 1;
         size_t cap = 512;
         g_radar_pats = malloc(cap * sizeof(char*));
         g_radar_strict = malloc(cap * sizeof(int));
@@ -4053,28 +4435,47 @@ int main(int argc, char **argv) {
             while (g_radar_ht[h] != -1) h = (h + 1) & (g_radar_hsize - 1);
             g_radar_ht[h] = i;
         }
-        g_files = &argv[3]; g_num_files = argc - 3;
+        int total_radar = file_targets_cnt + (rem_argc - 2);
+        char **all_radar = total_radar > 0 ? malloc((size_t)total_radar * sizeof(char *)) : NULL;
+        int ri = 0;
+        for (int i = 0; i < file_targets_cnt; i++) all_radar[ri++] = file_targets[i];
+        for (int i = 2; i < rem_argc; i++) all_radar[ri++] = rem_argv[i];
+        g_files = all_radar; g_num_files = total_radar;
         pthread_t th[NUM_THREADS]; int nt = g_num_files < NUM_THREADS ? g_num_files : NUM_THREADS;
         for (int t = 0; t < nt; t++) pthread_create(&th[t], NULL, mt_worker, (void*)1);
         for (int t = 0; t < nt; t++) pthread_join(th[t], NULL);
         for (int i = 0; i < g_radar_cnt; i++) if (g_radar_alive[i]) printf("%s\n", g_radar_pats[i]);
+        free(all_radar);
         return 0;
     }
-    int arg_off = 1, rflags = REG_EXTENDED | REG_NOSUB;
-    if (argc >= 4 && !strcmp(argv[1], "-i")) { rflags |= REG_ICASE; arg_off = 2; g_is_search = 1; }
-    if (argc < arg_off + 2) return 1;
-    if (strcmp(argv[arg_off], ".") == 0) g_is_all = 1;
-    else if (regcomp(&g_regex, argv[arg_off], rflags) == 0) g_use_regex = 1;
-    g_files = &argv[arg_off + 1]; g_num_files = argc - (arg_off + 1);
+    int arg_off = 0, rflags = REG_EXTENDED | REG_NOSUB;
+    if (rem_argc >= 2 && !strcmp(rem_argv[0], "-i")) { rflags |= REG_ICASE; arg_off = 1; g_is_search = 1; }
+    if (rem_argc < arg_off + 1) return 1;
+    if (strcmp(rem_argv[arg_off], ".") == 0) g_is_all = 1;
+    else if (regcomp(&g_regex, rem_argv[arg_off], rflags) == 0) g_use_regex = 1;
+    int pos_files = rem_argc - (arg_off + 1);
+    int total_elf = file_targets_cnt + pos_files;
+    if (total_elf <= 0) return 0;
+    char **all_elf = malloc((size_t)total_elf * sizeof(char *));
+    int ei = 0;
+    for (int i = 0; i < file_targets_cnt; i++) all_elf[ei++] = file_targets[i];
+    for (int i = 0; i < pos_files; i++) all_elf[ei++] = rem_argv[arg_off + 1 + i];
+    g_files = all_elf; g_num_files = total_elf;
     collect_xso_exports();
+    g_elf_done = 0;
+    emit_progress("ELF", 0, g_num_files, 1);
     g_file_out = calloc(g_num_files, sizeof(char*));
     pthread_t th[NUM_THREADS]; int nt = g_num_files < NUM_THREADS ? g_num_files : NUM_THREADS;
     for (int t = 0; t < nt; t++) pthread_create(&th[t], NULL, mt_worker, (void*)0);
     for (int t = 0; t < nt; t++) pthread_join(th[t], NULL);
+    emit_progress("ELF", g_num_files, g_num_files, 1);
     for (int i = 0; i < g_num_files; i++) {
         if (g_file_out[i]) { fputs(g_file_out[i], stdout); free(g_file_out[i]); }
     }
     free(g_file_out);
+    free(g_file_skip);
+    g_file_skip = NULL;
+    free(all_elf);
     if (g_use_regex) regfree(&g_regex);
     return 0;
 }
