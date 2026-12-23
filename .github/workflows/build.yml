@@ -17,6 +17,16 @@ on:
       - '.gitignore'
       - 'update.json'
   workflow_dispatch:
+    inputs:
+      custom_changelog:
+        description: 'Optional changelog note for Telegram post'
+        required: false
+        default: ''
+      publish_telegram:
+        description: 'Publish ZIP to Telegram channel'
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: write
@@ -89,6 +99,43 @@ jobs:
           ! unzip -l "${ZIP_NAME}" | grep -q "aosp_reference.sh"
           unzip -l "${ZIP_NAME}" | grep -q "aosp_reference.awk"
 
+      - name: Compute release & Telegram metadata
+        id: meta
+        shell: bash
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          RUN_NUM="${GITHUB_RUN_NUMBER}"
+          HEAD_HAS_VTAG="false"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_NAME="${GITHUB_REF#refs/tags/}"
+            VERSION_NAME="${TAG_NAME}"
+            TG_ZIP_NAME="Overridify-${TAG_NAME}.zip"
+          else
+            VERSION_NAME="${VERSION}-${SHORT_SHA}"
+            TG_ZIP_NAME="Overridify-${VERSION}-b${RUN_NUM}-${SHORT_SHA}.zip"
+            if [[ "${GITHUB_EVENT_NAME}" == "push" ]] && [ -n "$(git tag --points-at HEAD 'v*')" ]; then
+              HEAD_HAS_VTAG="true"
+            fi
+          fi
+
+          OUT_ZIP="${RUNNER_TEMP}/${TG_ZIP_NAME}"
+          cp "${ZIP_NAME}" "${OUT_ZIP}"
+
+          SHA256=$(sha256sum "${OUT_ZIP}" | awk '{print $1}')
+          BYTES=$(stat -c%s "${OUT_ZIP}")
+          SIZE_STR=$(awk -v b="$BYTES" 'BEGIN { if (b >= 1048576) printf "%.2f MB", b / 1048576; else printf "%.1f KB", b / 1024 }')
+
+          echo "head_has_vtag=${HEAD_HAS_VTAG}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "run_num=${RUN_NUM}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "zip_name=${TG_ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "zip_path=${OUT_ZIP}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          echo "size_str=${SIZE_STR}" >> "$GITHUB_OUTPUT"
+          echo "Prepared ${OUT_ZIP} (${SIZE_STR}, SHA-256: ${SHA256})"
+
       - name: Upload native binaries artifact
         uses: actions/upload-artifact@v4
         with:
@@ -144,3 +191,75 @@ jobs:
             git commit -m "chore(release): update update.json to ${VERSION} [skip ci]"
             git push origin main
           fi
+
+      - name: Auto-post ZIP to Telegram channel
+        if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.publish_telegram) && steps.meta.outputs.head_has_vtag != 'true'
+        shell: bash
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_THREAD_ID: ${{ secrets.TELEGRAM_THREAD_ID }}
+          ZIP_PATH: ${{ steps.meta.outputs.zip_path }}
+          ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          RUN_NUM: ${{ steps.meta.outputs.run_num }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          SHA256: ${{ steps.meta.outputs.sha256 }}
+          SIZE_STR: ${{ steps.meta.outputs.size_str }}
+          CUSTOM_CHANGELOG: ${{ inputs.custom_changelog }}
+          COMMIT_URL: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
+        run: |
+          if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+            echo "::warning::TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID secret is not set — skipping Telegram auto-post."
+            exit 0
+          fi
+
+          COMMIT_MSG=$(git log -1 --pretty=%B "$GITHUB_SHA")
+          export COMMIT_MSG
+
+          CAPTION=$(python3 - <<'PY'
+          import html, os
+
+          ver = html.escape(os.environ["VERSION_NAME"])
+          run_num = html.escape(os.environ["RUN_NUM"])
+          sha_short = html.escape(os.environ["SHORT_SHA"])
+          sha256 = html.escape(os.environ["SHA256"])
+          size_str = html.escape(os.environ["SIZE_STR"])
+          commit_url = html.escape(os.environ["COMMIT_URL"])
+          custom = os.environ.get("CUSTOM_CHANGELOG", "").strip()
+          commit_msg = os.environ.get("COMMIT_MSG", "").strip()
+          note = custom if custom else commit_msg
+          note_escaped = html.escape(note[:420])
+
+          lines = [
+              f"<b>Overridify {ver}</b> (build #{run_num})",
+              "",
+              f"<b>Изменения:</b>\n{note_escaped}" if note_escaped else "",
+              "",
+              f"📦 Размер: <code>{size_str}</code>",
+              f"🔐 SHA-256: <code>{sha256[:16]}…{sha256[-8:]}</code>",
+              f"🔗 Коммит: <a href=\"{commit_url}\">{sha_short}</a>",
+          ]
+          text = "\n".join(line for line in lines if line is not None)
+          print(text[:1000])
+          PY
+          )
+
+          CURL_ARGS=(
+            -sS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument"
+            --form-string "chat_id=${TELEGRAM_CHAT_ID}"
+            -F "document=@${ZIP_PATH};filename=${ZIP_NAME}"
+            --form-string "parse_mode=HTML"
+            --form-string "caption=${CAPTION}"
+          )
+          if [ -n "$TELEGRAM_THREAD_ID" ]; then
+            CURL_ARGS+=(--form-string "message_thread_id=${TELEGRAM_THREAD_ID}")
+          fi
+
+          RESPONSE=$(curl "${CURL_ARGS[@]}")
+
+          if ! echo "$RESPONSE" | python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get('ok') else 1)"; then
+            echo "::error::Telegram sendDocument failed: ${RESPONSE}"
+            exit 1
+          fi
+          echo "Successfully published ${ZIP_NAME} to Telegram."
