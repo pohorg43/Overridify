@@ -234,7 +234,7 @@ ensure_elf_cache() {
     local elf_sig_f="$OVER_TMP_DIR/elf_scan.sig"
     local scan_sig=$(stat -c '%Y:%s' "$SCAN" 2>/dev/null)
     local targets_sig=$(stat -c '%Y:%s' "$MODDIR/common/database/audit_targets.sh" 2>/dev/null)
-    local mod_ver="v1.8.1"
+    local mod_ver="v1.9"
     [ -f "$MODDIR/module.prop" ] && mod_ver=$(grep -m 1 '^version=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2)
     local mods_hash=$(cat "$OVER_TMP_DIR/mods.sig" 2>/dev/null | md5sum 2>/dev/null | awk '{print $1}')
     [ -z "$mods_hash" ] && mods_hash=$(cat "$OVER_TMP_DIR/mods.sig" 2>/dev/null | tr '\n' '_')
@@ -314,7 +314,7 @@ init_cache() {
     # Уровень 3 (RAM): Всегда актуальный снимок live getprop (выполняется синхронно за ~30-40 мс)
     getprop | tr -d '[]' | $AWK_BIN -F': ' '{print $1 "=" $2}' > "$CACHE_LIVE_PROPS" 2>/dev/null
 
-    local mod_ver="v1.8.1"
+    local mod_ver="v1.9"
     [ -f "$MODDIR/module.prop" ] && mod_ver=$(grep -m 1 '^version=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2)
     local scan_sig="$(stat -c '%Y:%s' "$SCAN" "$0" 2>/dev/null | tr '\n' '_')"
     local boot_sig="${GLOBAL_BOOT_TIME}_$(getprop ro.build.fingerprint)_${mod_ver}_${scan_sig}"
@@ -970,6 +970,7 @@ is_scanner_matching_aosp() {
         DEFAULT_TRUE|HARDCODED_TRUE) [ "$a_def" = "true" ] || [ "$a_def" = "1" ] && return 0 ;;
         DEFAULT_FALSE|HARDCODED_FALSE) [ "$a_def" = "false" ] || [ "$a_def" = "0" ] && return 0 ;;
         DEFAULT_INT:*|HARDCODED_INT:*) [ "${s_res#*: }" = "$a_def" ] && return 0 ;;
+        DEFAULT_FLOAT:*) [ "${s_res#*: }" = "$a_def" ] && return 0 ;;
         DEFAULT_STR:*|HARDCODED_STR:*) [ "${s_res#*: }" = "\"$a_def\"" ] || [ "${s_res#*: }" = "$a_def" ] && return 0 ;;
     esac
     return 1
@@ -1194,6 +1195,7 @@ render_audit_item() {
             DEFAULT_TRUE|HARDCODED_TRUE|*"DEFAULT_TRUE"*) dval="${C_GREEN}true${C_RESET}" ;;
             DEFAULT_FALSE|HARDCODED_FALSE|*"DEFAULT_FALSE"*) dval="${C_YELLOW}false${C_RESET}" ;;
             DEFAULT_INT:*|HARDCODED_INT:*|*"DEFAULT_INT"*) local iv="${sr#*DEFAULT_INT: }"; iv="${iv%%\)*}"; dval="${C_CYAN}${iv}${C_RESET}" ;;
+            DEFAULT_FLOAT:*|*"DEFAULT_FLOAT"*) local fv="${sr#*DEFAULT_FLOAT: }"; fv="${fv%%\)*}"; dval="${C_CYAN}${fv}${C_RESET}" ;;
             DEFAULT_STR:*|HARDCODED_STR:*|*"DEFAULT_STR"*) local sv="${sr#*DEFAULT_STR: \"}"; sv="${sv%\"*}"; [ -z "$sv" ] && dval="${C_GRAY}\"\"${C_RESET}" || dval="${C_CYAN}${sv}${C_RESET}" ;;
             *) local ref=$(get_aosp_ref_default "$p" "$API"); [ -n "$ref" ] && dval="${C_CYAN}${ref}${C_RESET}" || dval="${C_GRAY}[unset]${C_RESET}" ;;
         esac
@@ -1212,6 +1214,7 @@ render_audit_item_fast() {
             DEFAULT_TRUE|HARDCODED_TRUE|*"DEFAULT_TRUE"*) dval="${C_GREEN}true${C_RESET}" ;;
             DEFAULT_FALSE|HARDCODED_FALSE|*"DEFAULT_FALSE"*) dval="${C_YELLOW}false${C_RESET}" ;;
             DEFAULT_INT:*|HARDCODED_INT:*|*"DEFAULT_INT"*) local iv="${sr#*DEFAULT_INT: }"; iv="${iv%%\)*}"; dval="${C_CYAN}${iv}${C_RESET}" ;;
+            DEFAULT_FLOAT:*|*"DEFAULT_FLOAT"*) local fv="${sr#*DEFAULT_FLOAT: }"; fv="${fv%%\)*}"; dval="${C_CYAN}${fv}${C_RESET}" ;;
             DEFAULT_STR:*|HARDCODED_STR:*|*"DEFAULT_STR"*) local sv="${sr#*DEFAULT_STR: \"}"; sv="${sv%\"*}"; [ -z "$sv" ] && dval="${C_GRAY}\"\"${C_RESET}" || dval="${C_CYAN}${sv}${C_RESET}" ;;
             *) local ref=$(get_aosp_ref_default "$p" "$API"); [ -n "$ref" ] && dval="${C_CYAN}${ref}${C_RESET}" || dval="${C_GRAY}[unset]${C_RESET}" ;;
         esac
@@ -1266,6 +1269,9 @@ render_audit_comb_to_terminal() {
             else if (sr ~ /(DEFAULT_INT|HARDCODED_INT)/) {
                 iv = sr; sub(/^.*(DEFAULT_INT|HARDCODED_INT): /, "", iv); sub(/\).*$/, "", iv);
                 dval = c_cyan iv c_reset;
+            } else if (sr ~ /DEFAULT_FLOAT: /) {
+                fv = sr; sub(/^.*DEFAULT_FLOAT: /, "", fv); sub(/\).*$/, "", fv);
+                dval = c_cyan fv c_reset;
             } else if (sr ~ /(DEFAULT_STR|HARDCODED_STR)/) {
                 sv = sr; sub(/^.*(DEFAULT_STR|HARDCODED_STR): \"/, "", sv); sub(/\".*$/, "", sv);
                 dval = (sv != "" ? c_cyan sv c_reset : c_gray "\"\"" c_reset);
@@ -2075,7 +2081,7 @@ scan_and_print_junk() {
             local persist_rbin="$OVER_CACHE_DIR/radar_bins.cache"
             [ ! -w "$OVER_CACHE_DIR" ] && persist_rbin=""
             local scan_sig=$(stat -c '%Y:%s' "$SCAN" 2>/dev/null)
-            local mod_ver="v1.8.1"
+            local mod_ver="v1.9"
             [ -f "$MODDIR/module.prop" ] && mod_ver=$(grep -m 1 '^version=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2)
             local mods_hash=$(cat "$OVER_TMP_DIR/mods.sig" 2>/dev/null | md5sum 2>/dev/null | awk '{print $1}')
             [ -z "$mods_hash" ] && mods_hash=$(cat "$OVER_TMP_DIR/mods.sig" 2>/dev/null | tr '\n' '_')

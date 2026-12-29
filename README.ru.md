@@ -63,8 +63,10 @@
 | :--- | :--- |
 | **`DEFAULT_BOOL (true/false)`** | Зашитый булевый дефолт. |
 | **`DEFAULT_INT: <число>`** | Зашитый числовой дефолт. |
+| **`DEFAULT_FLOAT: <число>`** | Зашитый дефолт с плавающей точкой. |
 | **`DEFAULT_STR: "<текст>"`** | Зашитый строковый дефолт. |
 | **`DYNAMIC_DEFAULT`** | Бинарник реально обращается к свойству, но значение по умолчанию вычисляется динамически во время выполнения (Ведется активная работа над тем, чтобы сократить количество таких вердиктов - научить сканер нативно вычислять bool/int/str). |
+| **`DYNAMIC_SETTER`** | Бинарник только записывает свойство через `property_set`/`SetProperty`, не считывая его. |
 | **`NOT_FOUND_IN_BINARY`** | Свойство активно в системе (`getprop`), но в проверяемой библиотеке его чтения нет, либо это никем не читаемый рудимент. |
 
 ---
@@ -90,6 +92,29 @@ overridify preset [команда]          # Управление пресет�
 overridify search <запрос>           # Поиск нужного свойства по системным бинарникам и DEX
 overridify export [путь]             # Экспорт подробного отчёта аудита (по умолчанию на /sdcard)
 overridify help                      # Справка по всем командам CLI
+```
+
+### CLI нативного сканера (`overridify-scan` v11.1)
+
+Для скриптов и внешних интеграций `overridify-scan` можно вызывать напрямую как автономный ELF64 + Dalvik DEX/VDEX-сканер:
+
+| Флаг | Описание |
+| :--- | :--- |
+| `--format legacy\|tsv\|tsv-ext\|jsonl` | Формат вывода (алиасы: `--tsv`, `--tsv-ext`, `--jsonl`). `tsv` выводит 5 колонок (`KIND\tPROP\tVERDICT\tDEFAULT\tSOURCE`); `tsv-ext` и `jsonl` добавляют метаданные (`kind`, `prop`, `verdict`, `default`, `source`, `value_type`, `symbol`, `addr`, `detail`). |
+| `--elf-targets-file <path\|->` / `--dex-targets-file <path\|->` | Сканирование списков ELF и DEX за один процесс. `-` читает список из `stdin`. |
+| `--auto` / `--targets-file <path\|->` | Авто-маршрутизация: `.apk`/`.jar`/`.dex`/`.vdex` → DEX, остальные файлы → ELF. |
+| `--keys-file <path\|->` | Точный фильтр имён свойств (O(1) хеш-таблица; пустой файл даёт 0 совпадений). |
+| `--regex <pattern>` / `--icase` | Фильтрация свойств по POSIX ERE regex (работает и в ELF, и в DEX). |
+| `--dedup[=source\|global\|prop\|none]` | Дедупликация по `(kind, prop, source)` или глобально по `prop` с сохранением лучшего вердикта. |
+| `--threads <N>` | Число рабочих потоков `1..32` (`0` = авто по CPU, по умолчанию `8`). |
+| `--no-xso` / `--no-device-config` | Пропуск кросс-SO XSO/sysprop-прохода в ELF или `DeviceConfig`/`Aconfig` в DEX (прямые `SystemProperties.get*` сохраняются). |
+| `--progress` / `--stats` | Вывод прогресса `PROG\t<PHASE>\t<DONE>\t<TOTAL>` и итоговой сводки `STATS\t...` в `stderr`. |
+| `-h, --help` / `-v, --version` | Справка по CLI или версия сканера. |
+
+```bash
+overridify-scan --format jsonl --dedup --elf-targets-file elf.txt --dex-targets-file dex.txt --stats
+overridify-scan --tsv-ext --keys-file keys.txt --auto --targets-file - < targets.txt
+overridify-scan --tsv --no-xso --no-device-config --auto /system/lib64/libaudioflinger.so /system/framework/services.jar
 ```
 
 ---

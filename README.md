@@ -63,8 +63,10 @@ Result of static ARM64 machine code disassembly and Dalvik DEX bytecode inspecti
 | :--- | :--- |
 | **`DEFAULT_BOOL (true/false)`** | Resolved boolean compile-time default. |
 | **`DEFAULT_INT: <number>`** | Resolved integer compile-time default. |
+| **`DEFAULT_FLOAT: <number>`** | Resolved floating-point compile-time default. |
 | **`DEFAULT_STR: "<text>"`** | Resolved string compile-time default. |
 | **`DYNAMIC_DEFAULT`** | Binary genuinely reads the property, but its fallback value is computed dynamically at runtime. (Active work is underway to reduce the number of such verdicts by teaching the scanner to evaluate bool/int/str natively.) |
+| **`DYNAMIC_SETTER`** | Binary only writes to the property via `property_set`/`SetProperty` without reading it. |
 | **`NOT_FOUND_IN_BINARY`** | Property is present in `getprop`, but no reader exists in the target binary (or it is an unread legacy leftover). |
 
 ---
@@ -89,6 +91,29 @@ overridify preset [cmd]       # Manage presets (status / apply / reset / export 
 overridify search <query>     # Search properties across system ELF binaries and DEX framework
 overridify export [path]      # Export full detailed audit report (default: /sdcard/...)
 overridify help               # Show CLI command reference
+```
+
+### Native Scanner CLI (`overridify-scan` v11.1)
+
+For scripts and external integrations, `overridify-scan` can be invoked directly as a standalone ELF64 + Dalvik DEX/VDEX scanner:
+
+| Flag | Description |
+| :--- | :--- |
+| `--format legacy\|tsv\|tsv-ext\|jsonl` | Output format (aliases: `--tsv`, `--tsv-ext`, `--jsonl`). `tsv` outputs 5 columns (`KIND\tPROP\tVERDICT\tDEFAULT\tSOURCE`); `tsv-ext` and `jsonl` include 9 fields (`kind`, `prop`, `verdict`, `default`, `source`, `value_type`, `symbol`, `addr`, `detail`). |
+| `--elf-targets-file <path\|->` / `--dex-targets-file <path\|->` | Scan ELF and DEX target lists in a single process. Use `-` to read from `stdin`. |
+| `--auto` / `--targets-file <path\|->` | Auto-route `.apk`/`.jar`/`.dex`/`.vdex` targets to DEX and all other files to ELF. |
+| `--keys-file <path\|->` | Exact property name filter (O(1) hash table; empty file matches 0 records). |
+| `--regex <pattern>` / `--icase` | POSIX extended regex property filter (applies to both ELF and DEX). |
+| `--dedup[=source\|global\|prop\|none]` | Deduplicate results by `(kind, prop, source)` or globally by `prop`, keeping the highest-priority verdict. |
+| `--threads <N>` | Worker threads `1..32` (`0` = auto online CPUs, default `8`). |
+| `--no-xso` / `--no-device-config` | Skip cross-SO XSO/sysprop pre-pass in ELF, or skip `DeviceConfig`/`Aconfig` APIs in DEX (direct `SystemProperties.get*` calls remain). |
+| `--progress` / `--stats` | Emit throttled `PROG\t<PHASE>\t<DONE>\t<TOTAL>` updates or `STATS\t...` summaries to `stderr`. |
+| `-h, --help` / `-v, --version` | Show CLI help or print scanner version. |
+
+```bash
+overridify-scan --format jsonl --dedup --elf-targets-file elf.txt --dex-targets-file dex.txt --stats
+overridify-scan --tsv-ext --keys-file keys.txt --auto --targets-file - < targets.txt
+overridify-scan --tsv --no-xso --no-device-config --auto /system/lib64/libaudioflinger.so /system/framework/services.jar
 ```
 
 ---
